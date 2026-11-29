@@ -29,11 +29,176 @@ mandatory leaves, leaving optional/styling fields behind a drill-in.
 
 from __future__ import annotations
 
-from typing import Any, ClassVar, Literal
+import re
+from typing import Annotated, Any, ClassVar, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
-from pydantic.json_schema import SkipJsonSchema
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Discriminator,
+    Field,
+    field_validator,
+    model_validator,
+    Tag,
+    TypeAdapter,
+    ValidationError,
+    ValidatorFunctionWrapHandler,
+)
 from superset_core.widgets import MetricControl
+
+FilterScalar = str | int | float | bool
+
+# The option keys ECharts calls as functions and otherwise draws as text; only
+# these are checked, so prose elsewhere (`"2023 => 2024"`) is never refused.
+_FUNCTION_KEYS = frozenset({"formatter", "valueFormatter"})
+# JavaScript source rather than a template: `function (p) {...}` or an arrow
+# function. ECharts template strings (`{c} USD`) don't match.
+_JAVASCRIPT_FUNCTION = re.compile(
+    r"^\s*(?:async\s+)?(?:function\b\s*[\w$]*\s*\(|(?:\([^)]*\)|[\w$]+)\s*=>)"
+)
+FUNCTION_ALTERNATIVES = (
+    'use {"$template": "<Handlebars>"} where ECharts takes a formatter, or an '
+    "ECharts template string such as '{c} USD'"
+)
+
+
+def javascript_functions(value: Any, path: str = "", key: str = "") -> list[str]:
+    """Dotted paths of the formatters in ``value`` that are JavaScript functions.
+
+    A JSON option can't carry a function: ECharts draws the source text as the
+    label or tooltip, so such a string is refused rather than stored.
+    """
+    if isinstance(value, str):
+        function = key in _FUNCTION_KEYS and _JAVASCRIPT_FUNCTION.match(value)
+        return [path] if function else []
+    if isinstance(value, dict):
+        return [
+            found
+            for name, item in value.items()
+            for found in javascript_functions(
+                item, f"{path}.{name}" if path else name, name
+            )
+        ]
+    if isinstance(value, list):
+        return [
+            found
+            for index, item in enumerate(value)
+            for found in javascript_functions(item, f"{path}[{index}]")
+        ]
+    return []
+
+
+ColumnOperator = Literal[
+    "=",
+    "!=",
+    ">",
+    ">=",
+    "<",
+    "<=",
+    "LIKE",
+    "NOT LIKE",
+    "ILIKE",
+    "NOT ILIKE",
+    "IN",
+    "NOT IN",
+    "IS NULL",
+    "IS NOT NULL",
+    "IS TRUE",
+    "IS FALSE",
+    "TEMPORAL_RANGE",
+]
+NO_VALUE_OPERATORS = frozenset({"IS NULL", "IS NOT NULL", "IS TRUE", "IS FALSE"})
+LIST_OPERATORS = frozenset({"IN", "NOT IN"})
+
+
+class ColumnFilter(BaseModel):
+    """A fixed filter on one column of the binding's dataset."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    column: str = Field(min_length=1, description="A column of the dataset.")
+    op: ColumnOperator = Field(
+        description=(
+            "LIKE / NOT LIKE / ILIKE / NOT ILIKE take % wildcards; IN / NOT IN "
+            "take a list; IS NULL / IS NOT NULL / IS TRUE / IS FALSE take no "
+            "value; TEMPORAL_RANGE takes a time range on a temporal column, "
+            "such as `Last month` or `2024-01-01 : 2024-07-01`."
+        ),
+    )
+    value: FilterScalar | list[FilterScalar] | None = Field(
+        default=None,
+        description=(
+            "The value compared against: one scalar, a list for IN / NOT IN, "
+            "omitted for IS NULL / IS NOT NULL / IS TRUE / IS FALSE."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _value_fits_operator(self) -> ColumnFilter:
+        if self.op in NO_VALUE_OPERATORS:
+            if self.value is not None:
+                raise ValueError(f"{self.op} takes no value")
+        elif self.op in LIST_OPERATORS:
+            if not isinstance(self.value, list) or not self.value:
+                raise ValueError(f"{self.op} takes a non-empty list of values")
+        elif self.op == "TEMPORAL_RANGE":
+            if not isinstance(self.value, str) or not self.value:
+                raise ValueError("TEMPORAL_RANGE takes a time range string")
+        elif self.value is None or isinstance(self.value, list):
+            raise ValueError(f"{self.op} takes a single value")
+        return self
+
+
+class SqlFilter(BaseModel):
+    """A free SQL predicate, on rows (``WHERE``) or on aggregates
+    (``HAVING``)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    sql: str = Field(
+        min_length=1,
+        description=(
+            "A boolean SQL expression in the dataset's dialect, e.g. "
+            "`order_date >= '2024-01-01'` or `SUM(sales) > 1000` with "
+            '`"clause": "HAVING"`.'
+        ),
+    )
+    clause: Literal["WHERE", "HAVING"] = Field(
+        default="WHERE",
+        description="WHERE filters rows before aggregation, HAVING after it.",
+    )
+
+
+def _filter_kind(value: Any) -> str:
+    """Which filter a stored value means, by the key only one of them has, so
+    a bad value is reported against that filter's fields."""
+    if isinstance(value, SqlFilter) or (isinstance(value, dict) and "sql" in value):
+        return "sql"
+    return "column"
+
+
+BindingFilter = Annotated[
+    Annotated[ColumnFilter, Tag("column")] | Annotated[SqlFilter, Tag("sql")],
+    Discriminator(_filter_kind),
+]
+
+_binding_filters = TypeAdapter(list[BindingFilter])
+
+
+def parse_binding_filters(value: Any) -> list[ColumnFilter | SqlFilter]:
+    """``value`` as a binding's filters, or ``ValidationError`` whose locations
+    are ``(index, field)``: the union tag pydantic puts between them is not a
+    level of the stored value."""
+    try:
+        return _binding_filters.validate_python(value)
+    except ValidationError as ex:
+        errors = []
+        for error in ex.errors(include_url=False):
+            loc = error["loc"]
+            if len(loc) >= 2 and loc[1] in ("column", "sql"):
+                loc = (loc[0], *loc[2:])
+            errors.append({**error, "loc": loc})
+        raise ValidationError.from_exception_data(ex.title, errors) from None
 
 
 class SortKey(BaseModel):
@@ -61,8 +226,7 @@ class DataBinding(MetricControl):
         "datasetId",
         "metrics",
         "dimensions",
-        "timeGrain",
-        "timeGrainColumn",
+        "filters",
         "orderBy",
         "rowLimit",
     ]
@@ -78,37 +242,17 @@ class DataBinding(MetricControl):
         description="Columns to group by (the categories / series).",
         json_schema_extra={"x-control": "column-multi"},
     )
-    time_grain: str | None = Field(
-        default=None,
-        alias="timeGrain",
-        title="Time grain",
+    filters: list[BindingFilter] = Field(
+        default_factory=list,
+        title="Filters",
         description=(
-            "Optional time grain (Hour, Day, Week, Month, Quarter, Year, or "
-            "ISO-8601 duration) applied to the temporal dimension."
-        ),
-        json_schema_extra={
-            "x-control": "select",
-            "x-options": ["Hour", "Day", "Week", "Month", "Quarter", "Year"],
-        },
-    )
-    time_grain_column: str | None = Field(
-        default=None,
-        alias="timeGrainColumn",
-        title="Time grain column",
-        description=(
-            "Datetime column to truncate when `timeGrain` is set. "
-            "Defaults to the first dimension when omitted."
+            "The chart's own fixed filters, all applied (AND), on top of what "
+            "the canvas's filter widgets add at view time. "
+            '`{"column": "country", "op": "=", "value": "FR"}` filters one '
+            'column; `{"sql": "<predicate>"}` is a free SQL predicate, with '
+            '`"clause": "HAVING"` to filter aggregates.'
         ),
     )
-    # No `x-control` yet authors it through the control panel or MCP — it's
-    # populated by other means (e.g. a dashboard filter binding a chart).
-    # `SkipJsonSchema` keeps it out of the control schema (so `field_order`
-    # doesn't need it) while still round-tripping through `model_dump`;
-    # without it, committing the backend-normalized dump (see
-    # `commitWidgetProps`) would silently discard any authored filters, since
-    # Pydantic's default `extra="ignore"` drops fields the model doesn't
-    # declare.
-    filters: SkipJsonSchema[list[dict[str, Any]]] = Field(default_factory=list)
     row_limit: int = Field(
         default=1000,
         ge=1,
@@ -125,6 +269,24 @@ class DataBinding(MetricControl):
             '`[{"field": "revenue", "descending": true}]` for a top N.'
         ),
     )
+
+    @field_validator("filters", mode="wrap")
+    @classmethod
+    def _filters_without_union_tags(
+        cls, value: Any, handler: ValidatorFunctionWrapHandler
+    ) -> Any:
+        try:
+            return handler(value)
+        except ValidationError as ex:
+            raise ValidationError.from_exception_data(
+                ex.title,
+                [
+                    {**error, "loc": (error["loc"][0], *error["loc"][2:])}
+                    if len(error["loc"]) >= 2 and error["loc"][1] in ("column", "sql")
+                    else error
+                    for error in ex.errors(include_url=False)
+                ],
+            ) from None
 
 
 class MetricTileControls(BaseModel):
@@ -162,87 +324,6 @@ class MetricTileControls(BaseModel):
         title="Label",
         description="Caption under the number. Defaults to the column name.",
     )
-    target_param: str = Field(
-        default="",
-        alias="targetParam",
-        title="Target parameter",
-        description=(
-            "Optional parameter name from a Parameter widget; compares the "
-            "metric against that live target."
-        ),
-    )
-    show_delta: bool = Field(
-        default=False,
-        alias="showDelta",
-        title="Show period delta",
-        description=(
-            "When two or more rows are returned, display the percentage change "
-            "between the first and second row."
-        ),
-    )
-    show_sparkline: bool = Field(
-        default=False,
-        alias="showSparkline",
-        title="Show sparkline",
-        description=(
-            "When multiple rows are returned, render a compact trend sparkline "
-            "beneath the metric."
-        ),
-    )
-    comparison_label: str = Field(
-        default="",
-        alias="comparisonLabel",
-        title="Comparison label",
-        description='Optional label next to the delta (e.g. "vs prior period").',
-    )
-    abbreviate: bool = Field(
-        default=False,
-        title="Compact number format",
-        description="Format large numbers with compact suffixes (K, M, B, T).",
-    )
-    invert_delta: bool = Field(
-        default=False,
-        alias="invertDelta",
-        title="Invert delta polarity",
-        description=(
-            "Treat decreases as positive (green) and increases as negative "
-            "(red), useful for cost, latency, or churn metrics."
-        ),
-    )
-    target: float | None = Field(
-        default=None,
-        title="Static target",
-        description=(
-            "Optional static target value used for target delta and progress "
-            "bar when no target parameter is bound."
-        ),
-    )
-    show_progress: bool = Field(
-        default=False,
-        alias="showProgress",
-        title="Show target progress bar",
-        description=(
-            "Render a progress bar toward the resolved target value "
-            "(from targetParam or static target)."
-        ),
-    )
-    align: Literal["left", "center", "right"] = Field(
-        default="left",
-        title="Alignment",
-        description="Horizontal text alignment inside the KPI card.",
-    )
-    sparkline_area: bool = Field(
-        default=False,
-        alias="sparklineArea",
-        title="Sparkline area fill",
-        description="Fill the area beneath the sparkline curve.",
-    )
-    accent_color: str = Field(
-        default="",
-        alias="accentColor",
-        title="Accent color",
-        description="Optional CSS color for a left accent bar and sparkline.",
-    )
 
 
 class AgGridTableControls(BaseModel):
@@ -260,194 +341,11 @@ class AgGridTableControls(BaseModel):
         alias="columnDefs",
         title="Column definitions",
         description=(
-            "Optional column definitions (field, headerName, prefix, suffix, "
-            "decimals). When empty, columns are derived from the query result."
+            "Optional AG Grid column definitions. When empty, columns are "
+            "derived one-to-one from the query result columns."
         ),
         json_schema_extra={"x-control": "code", "x-language": "json"},
     )
-    conditional_formatting: list[dict[str, Any]] = Field(
-        default_factory=list,
-        alias="conditionalFormatting",
-        title="Conditional formatting",
-        description=(
-            "Optional list of conditional color rules ({column, operator, "
-            "value, valueTo, tone, color, backgroundColor})."
-        ),
-        json_schema_extra={"x-control": "code", "x-language": "json"},
-    )
-    threshold_param: str = Field(
-        default="",
-        alias="thresholdParam",
-        title="Threshold parameter",
-        description=(
-            "Optional numeric parameter name from a Parameter widget; highlights "
-            "the first numeric column against that live threshold."
-        ),
-    )
-    page_size: int = Field(
-        default=10,
-        ge=0,
-        le=500,
-        alias="pageSize",
-        title="Page size",
-        description="Number of rows per page (0 disables pagination).",
-    )
-    header_bg_color: str = Field(
-        default="",
-        alias="headerBgColor",
-        title="Header background color",
-        description="Optional CSS color for the table header background.",
-    )
-    header_text_color: str = Field(
-        default="",
-        alias="headerTextColor",
-        title="Header text color",
-        description="Optional CSS color for the table header text.",
-    )
-    striped: bool = Field(
-        default=False,
-        title="Striped rows",
-        description="Shade alternating table rows for easier scanning.",
-    )
-    sortable: bool = Field(
-        default=True,
-        title="Sortable columns",
-        description="Allow clicking column headers to sort rows.",
-    )
-    cross_filter: bool = Field(
-        default=False,
-        alias="crossFilter",
-        title="Emit cross-filter",
-        description=(
-            "Click a table row to filter other widgets in scope by the first dimension."
-        ),
-    )
-    searchable: bool = Field(
-        default=False,
-        title="Show search box",
-        description="Display a quick-filter search input above the table.",
-    )
-    density: Literal["compact", "normal", "comfortable"] = Field(
-        default="compact",
-        title="Row density",
-        description="Vertical spacing for table rows.",
-        json_schema_extra={
-            "x-control": "select",
-            "x-options": ["compact", "normal", "comfortable"],
-        },
-    )
-    wrap_text: bool = Field(
-        default=False,
-        alias="wrapText",
-        title="Wrap cell text",
-        description="Wrap long cell values across multiple lines instead of clipping.",
-    )
-
-
-class SeriesStyle(BaseModel):
-    """Per-series balloon styling, populated dynamically once the grouping
-    dimension is set and its distinct values are known."""
-
-    color: str = Field(
-        default="#e74c3c",
-        title="Color",
-        json_schema_extra={"x-control": "color"},
-    )
-    size_scale: float = Field(
-        default=1.0,
-        ge=0.25,
-        le=4.0,
-        alias="sizeScale",
-        title="Size scale (×)",
-        description=(
-            "Multiplier on the metric-derived balloon size for this series "
-            "(1 = as-is, 2 = twice as big)."
-        ),
-        json_schema_extra={"x-step": 0.25},
-    )
-
-
-class Customization(BaseModel):
-    """Per-series customization for the balloons widget.
-
-    ``series`` is ``x-dynamic``: empty until the ``dataBinding`` grouping
-    dimension is set, then the backend fills in one styled entry per distinct
-    dimension value the frontend discovered from the query results.
-    """
-
-    series: dict[str, SeriesStyle] = Field(
-        default_factory=dict,
-        title="Per-series styling",
-        json_schema_extra={
-            "x-dynamic": True,
-            "x-dependsOn": ["dataBinding"],
-            # The valid keys of this map are the distinct values of the widget's
-            # color dimension — named by the ``colorDimension`` prop, or the last
-            # ``dataBinding`` dimension when that's unset. Declaring the source
-            # lets a generic client enumerate/validate the keys (rather than a
-            # consumer guessing values like "F" for "girl").
-            "x-key-source": {
-                "dimensionFromProp": "colorDimension",
-                "fallback": "lastDimension",
-            },
-        },
-    )
-
-
-class BalloonsControls(BaseModel):
-    """Controls for the ``balloons`` chart widget (Chart Framework v2 POC).
-
-    One balloon per query row, colored and sized per series (the distinct
-    values of the first grouping dimension). ``customize`` is optional and
-    populated on demand.
-    """
-
-    model_config = ConfigDict(populate_by_name=True)
-
-    data_binding: DataBinding = Field(
-        alias="dataBinding",
-        title="Data",
-        description=(
-            "The query behind the balloons. Group by one or more dimensions "
-            "(one balloon per resulting row); the metric sizes each balloon."
-        ),
-    )
-    color_dimension: str = Field(
-        default="",
-        alias="colorDimension",
-        title="Color dimension",
-        description=(
-            "Which grouping dimension colors the balloons — its distinct values "
-            "become the customizable series. The value MUST be one of "
-            "`dataBinding.dimensions`; if the dimension you want to color by "
-            "isn't grouped yet, add it to `dimensions` as well (it is not enough "
-            "to name it here). Leave empty to color by the last dimension. "
-            'E.g. to color by gender: set this to "gender" AND include "gender" '
-            'in dimensions (e.g. dimensions ["name", "gender"]).'
-        ),
-        json_schema_extra={"x-control": "column"},
-    )
-    customize: Customization = Field(
-        default_factory=Customization,
-        title="Customize",
-        description="Per-series color and size overrides.",
-    )
-
-    @model_validator(mode="after")
-    def _color_dimension_must_be_grouped(self) -> "BalloonsControls":
-        """``colorDimension`` colors balloons by a dimension's distinct values,
-        so that dimension must actually be grouped. Naming it here without
-        adding it to ``dataBinding.dimensions`` would silently color by nothing;
-        surface it as a validation error instead (the message tells the caller
-        exactly what to fix)."""
-        dimensions = self.data_binding.dimensions
-        if self.color_dimension and self.color_dimension not in dimensions:
-            raise ValueError(
-                f'colorDimension "{self.color_dimension}" must be one of the '
-                f"dataBinding dimensions {dimensions}; add it to `dimensions` "
-                f"as well."
-            )
-        return self
 
 
 class MarkdownControls(BaseModel):
@@ -483,7 +381,7 @@ class SeriesOverride(BaseModel):
     color: str = Field(
         default="",
         title="Color",
-        description="Empty keeps the palette-assigned default.",
+        description="Empty means no explicit color; the renderer chooses.",
         json_schema_extra={"x-control": "color"},
     )
     visible: bool = Field(
@@ -579,70 +477,23 @@ class EchartsChrome(BaseModel):
             "x-options": ["item", "axis"],
         },
     )
-    tooltip_show: bool = Field(
-        default=True,
-        alias="tooltipShow",
-        title="Show tooltip",
-        description="Uncheck to disable hover tooltips on the chart.",
-    )
-    tooltip_format: str = Field(
+    tooltip_template: str = Field(
         default="",
-        alias="tooltipFormat",
-        title="Tooltip format",
-        description='ECharts tooltip template (e.g. "{b}: ${c}").',
-    )
-    label_show: bool = Field(
-        default=False,
-        alias="labelShow",
-        title="Show data labels",
-        description="Display value labels directly on chart elements.",
-    )
-    label_position: Literal["top", "inside", "bottom", "left", "right"] | None = Field(
-        default=None,
-        alias="labelPosition",
-        title="Data label position",
-        description="Placement of value labels relative to each bar/point.",
-        json_schema_extra={
-            "x-control": "select",
-            "x-options": ["top", "inside", "bottom", "left", "right"],
-        },
-    )
-    label_format: str = Field(
-        default="",
-        alias="labelFormat",
-        title="Data label format",
-        description='ECharts label template (e.g. "${c}" or "{c}%").',
-    )
-    label_color: str = Field(
-        default="",
-        alias="labelColor",
-        title="Data label color",
-        description="Text color for chart data labels.",
-        json_schema_extra={"x-control": "color"},
-    )
-    label_font_size: int | None = Field(
-        default=None,
-        ge=8,
-        le=32,
-        alias="labelFontSize",
-        title="Data label font size",
-        description="Font size in pixels for chart data labels.",
-    )
-    label_rotate: int = Field(
-        default=0,
-        ge=-90,
-        le=90,
-        alias="labelRotate",
-        title="Data label rotation (°)",
-        description="0 leaves the series' own `label.rotate` untouched.",
-    )
-    label_decimals: int | None = Field(
-        default=None,
-        ge=0,
-        le=10,
-        alias="labelDecimals",
-        title="Data label decimals",
-        description="Optional decimal places for numeric data labels.",
+        alias="tooltipTemplate",
+        title="Tooltip template",
+        description=(
+            "A Handlebars template for the tooltip's text, the syntax deck.gl "
+            "tooltips use. It sees the hovered item's ECharts params "
+            "(`seriesName`, `name`, `value`, `data`, `percent`, `marker`, ...) "
+            "and `items`, every item under the pointer for an axis trigger: "
+            '`{{marker}} {{seriesName}}: {{formatNumber value ",.2f"}}` or '
+            "`{{name}}\\n{{#each items}}{{marker}} {{seriesName}}: {{value}}\\n"
+            "{{/each}}`. Helpers: `formatNumber value d3-format`, "
+            "`formatDate value d3-time-format`, `default value fallback`. Plain "
+            "text, not HTML. Empty leaves the tooltip's own `formatter` (or "
+            "none) untouched."
+        ),
+        json_schema_extra={"x-control": "code", "x-language": "handlebars"},
     )
     x_axis_name: str = Field(
         default="",
@@ -665,15 +516,6 @@ class EchartsChrome(BaseModel):
         description=(
             'An ECharts axisLabel formatter template, e.g. "{value} kg". Empty '
             "leaves the axis's own `axisLabel.formatter` (or none) untouched."
-        ),
-    )
-    x_axis_date_format: str = Field(
-        default="",
-        alias="xAxisDateFormat",
-        title="X axis date format",
-        description=(
-            'Optional date format pattern (e.g. "YYYY-MM-DD", "MMM D, YYYY", '
-            '"MM/DD") applied to X axis date labels.'
         ),
     )
     y_axis_name: str = Field(
@@ -699,129 +541,6 @@ class EchartsChrome(BaseModel):
             "leaves the axis's own `axisLabel.formatter` (or none) untouched."
         ),
     )
-    target_param: str = Field(
-        default="",
-        alias="targetParam",
-        title="Target parameter",
-        description=(
-            "Optional parameter name (from a Parameter widget in scope) whose "
-            "numeric value renders as a horizontal target markLine on Cartesian charts."
-        ),
-    )
-    scroll_mode: Literal["none", "zoombar", "scrollbar"] = Field(
-        default="none",
-        alias="scrollMode",
-        title="Horizontal scroll mode",
-        description=(
-            "Optional X-axis horizontal scrolling for wide datasets: 'zoombar' "
-            "adds an interactive ECharts dataZoom slider; 'scrollbar' locks the "
-            "window to `visibleBars` items with a horizontal scrollbar."
-        ),
-        json_schema_extra={
-            "x-control": "select",
-            "x-options": ["none", "zoombar", "scrollbar"],
-        },
-    )
-    visible_bars: int | None = Field(
-        default=None,
-        ge=1,
-        le=500,
-        alias="visibleBars",
-        title="Visible bars / points",
-        description=(
-            "Number of X-axis categories shown at once when `scrollMode` is "
-            "'scrollbar' (defaults to 15) or initial window in 'zoombar' mode."
-        ),
-    )
-    time_grain_param: str = Field(
-        default="",
-        alias="timeGrainParam",
-        title="Time grain parameter",
-        description=(
-            "Optional Parameter widget name whose value overrides "
-            "dataBinding.timeGrain (e.g. P1D, P1W, P1M)."
-        ),
-    )
-    dimension_param: str = Field(
-        default="",
-        alias="dimensionParam",
-        title="Dimension parameter",
-        description=(
-            "Optional Parameter widget name whose value overrides the first "
-            "grouping dimension."
-        ),
-    )
-    metric_param: str = Field(
-        default="",
-        alias="metricParam",
-        title="Metric parameter",
-        description=(
-            "Optional Parameter widget name whose value overrides the first metric."
-        ),
-    )
-    number_format: Literal["none", "compact", "currency", "percent"] = Field(
-        default="none",
-        alias="numberFormat",
-        title="Number format",
-        description=(
-            "Compact number formatting applied to value axis ticks, data "
-            "labels, and tooltips."
-        ),
-        json_schema_extra={
-            "x-control": "select",
-            "x-options": ["none", "compact", "currency", "percent"],
-        },
-    )
-    currency_symbol: str = Field(
-        default="$",
-        alias="currencySymbol",
-        title="Currency symbol",
-        description="Prefix symbol used when `numberFormat` is 'currency'.",
-    )
-    above_target_color: str = Field(
-        default="",
-        alias="aboveTargetColor",
-        title="Above-target color",
-        description="Color for bars/points at or above `targetParam`.",
-        json_schema_extra={"x-control": "color"},
-    )
-    below_target_color: str = Field(
-        default="",
-        alias="belowTargetColor",
-        title="Below-target color",
-        description="Color for bars/points below `targetParam`.",
-        json_schema_extra={"x-control": "color"},
-    )
-    stack: bool = Field(
-        default=False,
-        title="Stack series",
-        description="Stack Cartesian bar/line/area series on the same stack group.",
-    )
-    horizontal: bool = Field(
-        default=False,
-        title="Horizontal bars",
-        description=(
-            "Swap X and Y axes on Cartesian charts so bars render horizontally."
-        ),
-    )
-    y_axis_min: float | None = Field(
-        default=None,
-        alias="yAxisMin",
-        title="Y axis minimum",
-        description="Optional fixed lower bound for the value axis.",
-    )
-    y_axis_max: float | None = Field(
-        default=None,
-        alias="yAxisMax",
-        title="Y axis maximum",
-        description="Optional fixed upper bound for the value axis.",
-    )
-    show_grid_lines: bool = Field(
-        default=True,
-        alias="showGridLines",
-        title="Show grid lines",
-        description="Uncheck to hide value-axis split grid lines.",
-    )
 
 
 class EchartsControls(BaseModel):
@@ -845,6 +564,16 @@ class EchartsControls(BaseModel):
     """
 
     model_config = ConfigDict(populate_by_name=True)
+
+    @field_validator("echarts_options")
+    @classmethod
+    def _no_javascript(cls, options: dict[str, Any]) -> dict[str, Any]:
+        if found := javascript_functions(options):
+            raise ValueError(
+                f"{found[0]} is a JavaScript function, which a JSON option "
+                f"cannot carry; {FUNCTION_ALTERNATIVES}"
+            )
+        return options
 
     data_binding: DataBinding = Field(
         alias="dataBinding",
@@ -871,8 +600,10 @@ class EchartsControls(BaseModel):
             "candlestick, boxplot, heatmap); and "
             '{"$bind": {"source": "theme", "token": "<token>"}} yields a Superset '
             "theme value. The $bind wrapper is required. Function-valued "
-            "options (formatter functions, renderItem) are not allowed; use "
-            "template strings. Features new in ECharts 6 are available: a "
+            "options are not allowed; where ECharts takes a formatter function "
+            '(`formatter`, `valueFormatter`) use {"$template": "<Handlebars>"} '
+            "(see `chrome.tooltipTemplate` for the syntax) or an ECharts "
+            "template string. Features new in ECharts 6 are available: a "
             "beeswarm is a scatter on a category axis with `jitter` and "
             "`jitterOverlap: false`, and an axis takes `breaks` to skip a "
             "value range."
@@ -889,19 +620,7 @@ class EchartsControls(BaseModel):
             "x-hidden-in-form": True,
         },
     )
-    chart_type: (
-        Literal[
-            "bar",
-            "line",
-            "scatter",
-            "sankey",
-            "calendar",
-            "treemap",
-            "sunburst",
-            "tree",
-        ]
-        | None
-    ) = Field(
+    chart_type: Literal["bar", "line", "scatter"] | None = Field(
         default=None,
         alias="chartType",
         title="Chart type",
@@ -915,16 +634,7 @@ class EchartsControls(BaseModel):
         ),
         json_schema_extra={
             "x-control": "select",
-            "x-options": [
-                "bar",
-                "line",
-                "scatter",
-                "sankey",
-                "calendar",
-                "treemap",
-                "sunburst",
-                "tree",
-            ],
+            "x-options": ["bar", "line", "scatter"],
         },
     )
     customize: EchartsCustomization = Field(
@@ -936,35 +646,6 @@ class EchartsControls(BaseModel):
         default_factory=EchartsChrome,
         title="Chrome",
         description="Structured title, legend, tooltip, and axis label overrides.",
-    )
-    cross_filter: bool = Field(
-        default=False,
-        alias="crossFilter",
-        title="Cross-filter on click",
-        description=(
-            "Emit a cross-filter from the first grouping dimension when a "
-            "point is clicked (requires dataBinding.dimensions to have at "
-            "least one entry). Clicking the same point again clears it."
-        ),
-    )
-    drill_down: bool = Field(
-        default=False,
-        alias="drillDown",
-        title="Drill-down on click",
-        description=(
-            "When multiple dimensions are bound on a Cartesian chart, clicking "
-            "a point drills into the next dimension with a breadcrumb trail."
-        ),
-    )
-    fit_mode: Literal["auto", "fit", "scroll"] = Field(
-        default="auto",
-        alias="fitMode",
-        title="Sizing mode",
-        description=(
-            "'auto' scrolls only when needed (e.g. multi-year calendars); "
-            "'fit' always scales to the widget box without scrollbars; "
-            "'scroll' preserves minimum readable dimensions."
-        ),
     )
 
 
@@ -1030,22 +711,6 @@ class FilterSelectControls(BaseModel):
         ),
         json_schema_extra={"x-hidden": True},
     )
-    label: str = Field(
-        default="",
-        title="Label",
-        description="Optional label shown above the filter control.",
-    )
-    display_mode: Literal["select", "checkbox", "radio"] = Field(
-        default="select",
-        alias="displayMode",
-        title="Display mode",
-        description="Render as a dropdown select, checkbox group, or radio buttons.",
-    )
-    orientation: Literal["horizontal", "vertical"] = Field(
-        default="horizontal",
-        title="Orientation",
-        description="Layout direction when displayMode is checkbox or radio.",
-    )
 
 
 class FilterBarControls(BaseModel):
@@ -1077,15 +742,6 @@ class TabControls(BaseModel):
         title="Title",
         description="The tab's label.",
     )
-    row_span: int | None = Field(
-        default=None,
-        alias="rowSpan",
-        ge=1,
-        title="Tab height (rows)",
-        description=(
-            "Optional explicit height in grid rows for this tab in view mode."
-        ),
-    )
 
 
 class GroupControls(BaseModel):
@@ -1097,249 +753,4 @@ class GroupControls(BaseModel):
         default="",
         title="Title",
         description="Optional heading shown above the group.",
-    )
-
-
-class FilterDateRangeControls(BaseModel):
-    """Controls for the ``filter.date_range`` widget (a temporal range filter)."""
-
-    model_config = ConfigDict(populate_by_name=True)
-
-    dataset_id: int = Field(
-        alias="datasetId",
-        title="Dataset ID",
-        description="Numeric id of the dataset this filter targets.",
-        json_schema_extra={"x-dynamic": True},
-    )
-    column: str = Field(
-        default="",
-        min_length=1,
-        title="Column",
-        description="Temporal column name on the dataset to filter.",
-        json_schema_extra={"x-dynamic": True},
-    )
-    label: str = Field(
-        default="",
-        title="Label",
-        description="Optional label shown next to the date range picker.",
-    )
-    default_range: str = Field(
-        default="",
-        alias="defaultRange",
-        title="Default time range",
-        description='Optional initial preset (e.g. "Last 7 days", "Last 30 days").',
-    )
-
-
-class CalloutControls(BaseModel):
-    """Controls for a ``callout`` insight/notice box."""
-
-    model_config = ConfigDict(populate_by_name=True)
-
-    variant: Literal["info", "success", "warning", "error"] = Field(
-        default="info",
-        title="Variant",
-        description="Visual tone of the callout box.",
-    )
-    title: str = Field(
-        default="",
-        title="Title",
-        description="Short heading for the callout.",
-    )
-    message: str = Field(
-        default="",
-        title="Message",
-        description="Body text of the callout.",
-    )
-
-
-class HeaderControls(BaseModel):
-    """Controls for a ``header`` section banner."""
-
-    model_config = ConfigDict(populate_by_name=True)
-
-    title: str = Field(
-        default="",
-        title="Title",
-        description="Primary heading text.",
-    )
-    subtitle: str = Field(
-        default="",
-        title="Subtitle",
-        description="Optional supporting description beneath the heading.",
-    )
-    level: int = Field(
-        default=3,
-        ge=1,
-        le=5,
-        title="Heading level",
-        description="HTML heading level (1 = largest, 5 = smallest).",
-    )
-
-
-class PivotTableControls(BaseModel):
-    """Controls for the ``pivot-table`` widget (cross-tabulated summary)."""
-
-    model_config = ConfigDict(populate_by_name=True)
-
-    data_binding: DataBinding = Field(
-        alias="dataBinding",
-        title="Data",
-        description="The query behind the pivot table.",
-    )
-    row_fields: list[str] = Field(
-        default_factory=list,
-        alias="rowFields",
-        title="Row dimensions",
-        description="Dimension columns used for pivot rows.",
-    )
-    column_fields: list[str] = Field(
-        default_factory=list,
-        alias="columnFields",
-        title="Column dimensions",
-        description="Dimension columns used for pivot columns.",
-    )
-    metric: str = Field(
-        default="",
-        title="Value column",
-        description="Numeric column to aggregate. Defaults to the first numeric column.",
-    )
-    label: str = Field(
-        default="",
-        title="Title",
-        description="Optional title used for export and maximize modal.",
-    )
-    show_row_totals: bool = Field(
-        default=True,
-        alias="showRowTotals",
-        title="Show row totals",
-        description="Append a Total column summing each row.",
-    )
-    show_col_totals: bool = Field(
-        default=True,
-        alias="showColTotals",
-        title="Show column totals",
-        description="Append a Total row summing each column.",
-    )
-    decimals: int = Field(
-        default=0,
-        ge=0,
-        le=10,
-        title="Decimal places",
-        description="How many decimal places to display.",
-    )
-    prefix: str = Field(default="", title="Prefix")
-    suffix: str = Field(default="", title="Suffix")
-    conditional_formatting: list[dict[str, Any]] = Field(
-        default_factory=list,
-        alias="conditionalFormatting",
-        title="Conditional formatting",
-        description=(
-            "Optional list of conditional color rules ({operator, value, "
-            "valueTo, tone, color, backgroundColor})."
-        ),
-        json_schema_extra={"x-control": "code", "x-language": "json"},
-    )
-    cross_filter: bool = Field(
-        default=False,
-        alias="crossFilter",
-        title="Cross-filter on click",
-        description=(
-            "Emit a cross-filter when a row dimension cell or data cell is clicked. "
-            "Clicking the same cell again clears it."
-        ),
-    )
-    display_mode: Literal["value", "row_percent", "col_percent", "total_percent"] = (
-        Field(
-            default="value",
-            alias="displayMode",
-            title="Display mode",
-            description=(
-                "Show raw values or percentages of row, column, or grand total."
-            ),
-            json_schema_extra={
-                "x-control": "select",
-                "x-options": ["value", "row_percent", "col_percent", "total_percent"],
-            },
-        )
-    )
-    compact_numbers: bool = Field(
-        default=False,
-        alias="compactNumbers",
-        title="Compact numbers",
-        description="Abbreviate large numbers (e.g. 1.2M, 450K).",
-    )
-    freeze_row_fields: bool = Field(
-        default=True,
-        alias="freezeRowFields",
-        title="Freeze row columns",
-        description=(
-            "Pin row dimension columns on the left when scrolling horizontally."
-        ),
-    )
-
-
-class ParameterOption(BaseModel):
-    """Display label and emitted value for a ``parameter`` select option."""
-
-    label: str = Field(min_length=1, title="Label")
-    value: bool | str | int | float = Field(title="Value")
-
-
-class ParameterControls(BaseModel):
-    """Controls for a Tableau-style ``parameter`` widget."""
-
-    model_config = ConfigDict(populate_by_name=True)
-
-    name: str = Field(
-        min_length=1,
-        title="Parameter name",
-        description="Key published to target widgets (e.g. 'salesTarget').",
-    )
-    label: str = Field(
-        default="",
-        title="Label",
-        description="Display label shown above the parameter input.",
-    )
-    input_type: Literal["number", "slider", "select", "text", "switch"] = Field(
-        default="number",
-        alias="inputType",
-        title="Input type",
-        description="UI control for adjusting the parameter value.",
-    )
-    default_value: bool | str | int | float = Field(
-        default=0,
-        alias="defaultValue",
-        title="Default value",
-        description="Initial parameter value published on load.",
-    )
-    on_value: bool | str | int | float = Field(
-        default=True,
-        alias="onValue",
-        title="Switch ON value",
-        description="Value published when inputType is 'switch' and toggled on.",
-    )
-    off_value: bool | str | int | float = Field(
-        default=False,
-        alias="offValue",
-        title="Switch OFF value",
-        description="Value published when inputType is 'switch' and toggled off.",
-    )
-    min_value: float | None = Field(
-        default=None,
-        alias="minValue",
-        title="Minimum value",
-    )
-    max_value: float | None = Field(
-        default=None,
-        alias="maxValue",
-        title="Maximum value",
-    )
-    step: float = Field(default=1, gt=0, title="Step")
-    options: list[str | ParameterOption] = Field(
-        default_factory=list,
-        title="Options",
-        description=(
-            "Selectable values (or `{label, value}` pairs) when inputType is 'select'."
-        ),
     )

@@ -85,7 +85,6 @@ TOOLS = (
     "get_canvas",
     "create_canvas_draft",
     "get_canvas_draft",
-    "get_canvas_settings_schema",
     "commit_canvas_draft",
     "delete_canvas_draft",
     "update_canvas",
@@ -268,6 +267,11 @@ def _assert_operation_schema(
         "swap",
     }
     assert all("op" in variant["required"] for variant in variants.values())
+    # Two siblings exchange places, each keeping its own size; see `SwapOp`.
+    # One operation rather than two places, because the grid is resolved after
+    # every operation and sent apart the second would be decided against the
+    # grid the first left behind.
+    assert set(variants["swap"]["required"]) == {"op", "id", "partner"}
     assert "widgetType" in variants["add"]["properties"]
     assert "widget_type" not in variants["add"]["properties"]
     assert variants["move"]["properties"]["index"]["anyOf"][0]["minimum"] == 0
@@ -283,11 +287,19 @@ def _assert_operation_schema(
 
 
 # What the draft tools must advertise even within the shipped prose budgets of
-# tool search and compact native listings.
+# tool search and compact native listings, while publishing is enabled.
 DRAFT_RECOVERY_GUIDANCE = {
+    "create_canvas_draft": (
+        "Every canvas content change goes through a draft",
+        "published only when the user explicitly asks",
+        "give the user its review URL",
+        "Edit with ``apply_canvas_draft_ops``",
+        "Publish with ``commit_canvas_draft``, if available",
+        "otherwise the user publishes in the UI",
+    ),
     "apply_canvas_draft_ops": (
         "in order and atomically",
-        "Only the draft changes; ``commit_canvas_draft`` publishes it",
+        "Only the draft changes, until it is published at the user's explicit request",
         "Send the last ``draft_revision`` as ``revision``",
         "``DraftRevisionConflict``, reload the draft",
     ),
@@ -300,17 +312,49 @@ DRAFT_RECOVERY_GUIDANCE = {
     ),
 }
 
+# With ``MCP_CANVAS_AGENT_PUBLISH`` off the commit tool is not registered, so
+# the remaining draft tools must still carry explicit publish intent on their
+# own, without depending on the absent tool's guidance.
+PUBLISH_DISABLED_GUIDANCE = {
+    name: phrases
+    for name, phrases in DRAFT_RECOVERY_GUIDANCE.items()
+    if name != "commit_canvas_draft"
+}
+
 
 def _assert_draft_recovery_guidance(
-    descriptions: dict[str, str], *, budget: int | None
+    descriptions: dict[str, str],
+    *,
+    budget: int | None,
+    guidance: dict[str, tuple[str, ...]] = DRAFT_RECOVERY_GUIDANCE,
 ) -> None:
     """Publish intent and conflict recovery survive the advertised prose budget."""
-    for name, phrases in DRAFT_RECOVERY_GUIDANCE.items():
+    for name, phrases in guidance.items():
         description = descriptions[name]
         if budget:
             assert len(description) <= budget, name
         prose = " ".join(description.split())
         assert [phrase for phrase in phrases if phrase not in prose] == [], name
+
+
+async def _publish_disabled_server(**kwargs: Any) -> FastMCP:
+    """The canvas tools as registered while agent publishing is turned off."""
+    server = await _server(structured=False, **kwargs)
+    # Mirrors the removal ``MCP_CANVAS_AGENT_PUBLISH=False`` performs.
+    server.local_provider.remove_tool("commit_canvas_draft")
+    return server
+
+
+def _assert_publish_disabled_guidance(
+    descriptions: dict[str, str], *, budget: int
+) -> None:
+    """Draft guidance stands alone when the commit tool is not advertised."""
+    assert "commit_canvas_draft" not in descriptions
+    _assert_draft_recovery_guidance(
+        descriptions, budget=budget, guidance=PUBLISH_DISABLED_GUIDANCE
+    )
+    # Applying ops never sends the client to the absent publish tool.
+    assert "commit_canvas_draft" not in descriptions["apply_canvas_draft_ops"]
 
 
 @pytest.mark.asyncio
@@ -374,6 +418,39 @@ async def test_canvas_search_preserves_full_schema_or_explicit_summary(
             _assert_operation_schema(
                 tool["inputSchema"], create=name == "create_canvas"
             )
+
+
+@pytest.mark.asyncio
+async def test_compact_listing_keeps_draft_guidance_without_publish_tool() -> None:
+    """Compact native listing keeps publish intent when commit is disabled."""
+    server = await _publish_disabled_server(compact=True)
+    async with Client(server) as client:
+        descriptions = {
+            tool.name: tool.description or "" for tool in await client.list_tools()
+        }
+    _assert_publish_disabled_guidance(
+        descriptions, budget=MCP_NATIVE_TOOL_LIST_CONFIG["max_description_length"]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("summary", [False, True])
+async def test_search_keeps_draft_guidance_without_publish_tool(
+    summary: bool,
+) -> None:
+    """Tool search keeps publish intent when commit is disabled."""
+    server = await _publish_disabled_server(proxy=True, summary=summary)
+    async with Client(server) as client:
+        result = await client.call_tool_mcp("search_tools", {})
+    assert result.isError is False
+    block = result.content[0]
+    assert isinstance(block, TextContent)
+    descriptions = {
+        tool["name"]: tool["description"] for tool in json.loads(block.text)
+    }
+    _assert_publish_disabled_guidance(
+        descriptions, budget=MCP_TOOL_SEARCH_CONFIG["max_description_length"]
+    )
 
 
 @pytest.mark.asyncio
@@ -1041,12 +1118,19 @@ async def test_absolute_links_cover_the_canvas_and_draft_lifecycle(
         assert changed["url"] == draft_url
         preview = await invoke(
             "preview_widget",
-            canvas_id=999,
+            canvas_id=canvas_id,
             draft_token=draft["token"],
             placement_id="note",
         )
         assert preview["canvas_id"] == canvas_id
         assert preview["url"] == draft_url
+        elsewhere = await invoke(
+            "preview_widget",
+            canvas_id=999,
+            draft_token=draft["token"],
+            placement_id="note",
+        )
+        assert elsewhere["error_type"] == "DraftUnavailable"
         committed = await invoke(
             "commit_canvas_draft", token=draft["token"], revision=1
         )
@@ -1062,11 +1146,11 @@ async def test_absolute_links_cover_the_canvas_and_draft_lifecycle(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("structured", [False, True])
 @pytest.mark.parametrize("proxy", [False, True])
-@pytest.mark.parametrize("renderer_error", [False, True])
+@pytest.mark.parametrize("renderer_outcome", ["success", "warning", "error"])
 async def test_preview_image_envelopes_and_metrics_keep_the_error_contract(
     structured: bool,
     proxy: bool,
-    renderer_error: bool,
+    renderer_outcome: str,
     app: SupersetApp,
     mocker: MockerFixture,
 ) -> None:
@@ -1082,7 +1166,7 @@ async def test_preview_image_envelopes_and_metrics_keep_the_error_contract(
         "nodes": {
             "chart": {
                 "widgetType": "echarts",
-                "props": {},
+                "props": {"chartType": "bar"},
                 "layout": {"colSpan": 12, "rowSpan": 8},
             }
         },
@@ -1091,10 +1175,12 @@ async def test_preview_image_envelopes_and_metrics_keep_the_error_contract(
         "png": "aGk=",
         "width": 100,
         "height": 100,
-        "warnings": ["Check labels"],
     }
-    if renderer_error:
-        rendered["error"] = "Invalid ECharts option"
+    if renderer_outcome == "warning":
+        rendered["warnings"] = ["Tooltip prints [object Object]"]
+    elif renderer_outcome == "error":
+        rendered["error"] = "Unknown series type: custom"
+        rendered["option"] = {"series": [{"type": "custom"}]}
     mocker.patch(f"{MODULE}.preview_widget._render", return_value=rendered)
     stats = mocker.patch("superset.mcp_service.middleware.stats_logger_manager")
     async with Client(server) as client:
@@ -1105,16 +1191,26 @@ async def test_preview_image_envelopes_and_metrics_keep_the_error_contract(
             proxy=proxy,
         )
     data = _data(result, structured=structured)
-    assert any(isinstance(block, ImageContent) for block in result.content)
+    assert any(isinstance(block, ImageContent) for block in result.content) == (
+        renderer_outcome != "error"
+    )
+    assert data["rendered"] == (renderer_outcome != "error")
+    if renderer_outcome == "warning":
+        assert data["warnings"] == ["Tooltip prints [object Object]"]
+    elif renderer_outcome == "error":
+        assert not data.get("warnings")
+        assert "image" not in data
+        assert data["error"] == "Unknown series type: custom"
+        assert data["option"] == {"series": [{"type": "custom"}]}
     assert data["url"] == f"{BASE_URL}/canvas/sales/"
-    assert data.get("error_type") == ("RendererError" if renderer_error else None)
-    outcome = "error" if renderer_error else "success"
+    assert data.get("error_type") == (
+        "RendererError" if renderer_outcome == "error" else None
+    )
+    outcome = "error" if renderer_outcome == "error" else "success"
     counters = [call.args[0] for call in stats.instance.incr.call_args_list]
     assert counters.count(f"mcp.tool.preview_widget.{outcome}") == 1
-    assert (
-        f"mcp.tool.preview_widget.{'success' if renderer_error else 'error'}"
-        not in counters
-    )
+    opposite = "success" if outcome == "error" else "error"
+    assert f"mcp.tool.preview_widget.{opposite}" not in counters
     assert not any(name.startswith("mcp.tool.call_tool.") for name in counters)
 
 
@@ -1141,10 +1237,14 @@ async def test_returned_canvas_errors_count_once_on_both_transports(
 ) -> None:
     server = await _server(structured=structured, proxy=proxy)
     mocker.patch(f"{MODULE}.get_canvas.CanvasDAO.find_by_id_or_uuid", return_value=None)
-    for name in ("get_canvas_draft", "delete_canvas_draft"):
-        mocker.patch(
-            f"{MODULE}.{name}.load_draft", side_effect=CanvasDraftNotFoundError()
-        )
+    mocker.patch(
+        f"{MODULE}.get_canvas_draft.load_draft",
+        side_effect=CanvasDraftNotFoundError(),
+    )
+    mocker.patch(
+        f"{MODULE}.delete_canvas_draft.DeleteCanvasDraftCommand.run",
+        side_effect=CanvasDraftNotFoundError(),
+    )
     stats = mocker.patch("superset.mcp_service.middleware.stats_logger_manager")
     async with Client(server) as client:
         result = await _call(client, tool, arguments, proxy=proxy)
@@ -1201,7 +1301,9 @@ async def test_preview_dataset_denial_keeps_permission_type_on_the_wire(
         )
     data = _data(result, structured=structured)
     assert data["error_type"] == "DatasetNotAccessible"
-    assert data["error"] == f"The widget's query failed: {denied}"
+    assert data["error"] == (
+        "The widget's dataset does not exist, or you have no access to it."
+    )
     assert data["url"] == f"{BASE_URL}/canvas/sales/"
     assert not {"sample_rows", "row_count", "query", "image", "option"} & data.keys()
     assert not any(isinstance(block, ImageContent) for block in result.content)
@@ -1210,36 +1312,3 @@ async def test_preview_dataset_denial_keeps_permission_type_on_the_wire(
     assert counters.count("mcp.tool.preview_widget.error") == 1
     assert "mcp.tool.preview_widget.success" not in counters
     assert not any(name.startswith("mcp.tool.call_tool.") for name in counters)
-
-
-@pytest.mark.asyncio
-async def test_get_canvas_settings_schema_exposes_card_styles() -> None:
-    server = await _server(structured=True, compact=False)
-    async with Client(server) as client:
-        full = _data(
-            await _call(client, "get_canvas_settings_schema", {}, proxy=False),
-            structured=True,
-        )
-        scoped = _data(
-            await _call(
-                client, "get_canvas_settings_schema", {"key": "display"}, proxy=False
-            ),
-            structured=True,
-        )
-
-    assert full["keys"] == ["refresh", "colors", "display", "crossFilters"]
-    assert set(full["settings_schema"]["properties"]) == {
-        "refresh",
-        "colors",
-        "display",
-        "crossFilters",
-    }
-    assert set(scoped["settings_schema"]["properties"]) == {"display"}
-    card_style = scoped["settings_schema"]["$defs"]["CardStyle"]["properties"]
-    assert {
-        "backgroundColor",
-        "borderless",
-        "hideTitle",
-        "titleAlign",
-        "subtitle",
-    } <= set(card_style)

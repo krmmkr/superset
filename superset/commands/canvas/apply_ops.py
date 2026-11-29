@@ -20,10 +20,11 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from functools import partial
 from typing import Any
 from uuid import UUID
 
+from sqlalchemy.exc import IntegrityError, NoResultFound, SQLAlchemyError
+from sqlalchemy.orm.exc import StaleDataError
 from superset_core.canvas import StoredWidget, WidgetResolver
 
 from superset import db, security_manager
@@ -55,6 +56,7 @@ from superset.commands.canvas.exceptions import (
     DefinitionInvalidError,
     DraftConflictError,
 )
+from superset.commands.utils import raise_if_managed_externally
 from superset.daos.canvas import CanvasDAO
 from superset.exceptions import SupersetSecurityException
 from superset.models.canvas import Canvas
@@ -149,6 +151,8 @@ def apply_batches(
     definition: dict[str, Any],
     batches: list[list[Operation]],
     pending: dict[str, StoredWidget] | None = None,
+    *,
+    keep_unplaced: bool = False,
 ) -> tuple[dict[str, Any], list[AppliedOperation]]:
     """
     Apply each batch in turn, resolving layout once per batch.
@@ -167,8 +171,16 @@ def apply_batches(
     """
     applied: list[AppliedOperation] = []
     first_index = 0
-    for batch in batches:
-        definition, step = apply_or_raise(definition, batch, pending, first_index)
+    for index, batch in enumerate(batches):
+        # A widget a later batch adds is unplaced until that batch runs, so
+        # only the last batch may drop what ends up unplaced.
+        definition, step = apply_or_raise(
+            definition,
+            batch,
+            pending,
+            first_index,
+            keep_unplaced=keep_unplaced or index < len(batches) - 1,
+        )
         applied.extend(step)
         first_index += len(batch)
     return definition, applied
@@ -208,11 +220,35 @@ class ApplyCanvasOperationsCommand(BaseCommand):
         if canvas is None:
             raise CanvasNotFoundError()
         self._canvas_id = canvas.id
-        result = self._apply()
+        result = transaction(on_error=self._on_error)(self._apply)()
         publish_canvas_changed(self._canvas_id)
         return result
 
-    @transaction(on_error=partial(on_error, reraise=CanvasUpdateFailedError))
+    def _on_error(self, ex: Exception) -> None:
+        """
+        Map database errors to what they mean for the caller where that is
+        known, and log the rest, which surface only as a generic failure.
+        """
+        if isinstance(ex, NoResultFound):
+            # Deleted after it was looked up, before it was locked.
+            raise CanvasNotFoundError() from ex
+        if isinstance(ex, IntegrityError):
+            # Another write logged the same revision first: a backend without
+            # row locks let both through ``CanvasDAO.lock``.
+            canvas = CanvasDAO.find_by_id(self._canvas_id)
+            if canvas is None:
+                raise CanvasNotFoundError() from ex
+            if self._strict:
+                raise DraftConflictError(
+                    canvas.revision,
+                    canvas_changed=True,
+                    current_canvas_revision=canvas.revision,
+                ) from ex
+            raise DefinitionConflictError(canvas.revision, [], stale=True) from ex
+        if isinstance(ex, SQLAlchemyError):
+            logger.exception("Failed to apply operations to canvas %s", self._canvas_id)
+        on_error(ex, reraise=CanvasUpdateFailedError)
+
     def _apply(self) -> ApplyResult:
         self.validate()
         canvas = CanvasDAO.lock(self._canvas_id)
@@ -234,13 +270,18 @@ class ApplyCanvasOperationsCommand(BaseCommand):
         if self._base_revision != current:
             self._check_overlap(current, applied_touches(applied))
 
-        save_widgets(pending, canvas)
+        widget_changes = save_widgets(pending, canvas, definition)
         revision = current + 1
         canvas.definition = json.dumps(definition)
         canvas.definition_version = definition["version"]
         canvas.revision = revision
+        # Widget edits are logged as what was saved rather than as the
+        # operations that made them, which a draft does not carry to commit.
         CanvasDAO.log(
-            canvas.id, revision, [a for a in applied if a.replay], get_user_id()
+            canvas.id,
+            revision,
+            [a for a in applied if a.replay] + widget_changes,
+            get_user_id(),
         )
         CanvasDAO.prune(canvas.id, revision - OP_LOG_RETAINED_REVISIONS)
         return ApplyResult(
@@ -273,6 +314,7 @@ class ApplyCanvasOperationsCommand(BaseCommand):
             security_manager.raise_for_editorship(canvas)
         except SupersetSecurityException as ex:
             raise CanvasForbiddenError() from ex
+        raise_if_managed_externally(canvas, CanvasForbiddenError)
         resolver = PendingWidgetResolver(get_widget_resolver(), self._widgets)
         if issues := placement_issues(self._ops, resolver):
             raise DefinitionInvalidError(
@@ -280,13 +322,22 @@ class ApplyCanvasOperationsCommand(BaseCommand):
             )
 
 
-def save_widgets(pending: dict[str, StoredWidget], canvas: Canvas) -> None:
+def save_widgets(
+    pending: dict[str, StoredWidget],
+    canvas: Canvas,
+    definition: dict[str, Any] | None = None,
+) -> list[AppliedOperation]:
     """
     Create the new widgets in ``pending`` and write the changed ones, each only
     if nobody saved it since it was loaded. A new widget is edited by the
     canvas's editors and read through the canvases that place it.
+
+    Returns the changes to existing widgets as ``set_props`` and ``rename``
+    operations on each placement of them in ``definition``, for the log.
     """
     changed: list[str] = []
+    updated: list[str] = []
+    changes: list[AppliedOperation] = []
     for widget_id, widget in pending.items():
         if widget.revision is None:
             db.session.add(
@@ -313,17 +364,57 @@ def save_widgets(pending: dict[str, StoredWidget], canvas: Canvas) -> None:
             security_manager.raise_for_editorship(row)
         except SupersetSecurityException as ex:
             raise CanvasForbiddenError() from ex
+        if definition is not None:
+            changes += _widget_changes(definition, widget_id, row, widget)
         row.name = widget.name
         row.props = widget.props
         row.schema_version = widget.schema_version
         row.revision = widget.revision + 1
+        updated.append(widget_id)
     if changed:
         raise DraftConflictError(
             canvas.revision,
             widgets=sorted(changed),
             current_canvas_revision=canvas.revision,
         )
-    db.session.flush()
+    # Read before the flush, which leaves the session unusable if it fails.
+    revision = canvas.revision
+    try:
+        db.session.flush()
+    except StaleDataError as ex:
+        # Widget rows aren't locked: one saved after its revision was read.
+        raise DraftConflictError(
+            revision, widgets=sorted(updated), current_canvas_revision=revision
+        ) from ex
+    return changes
+
+
+def _widget_changes(
+    definition: dict[str, Any], widget_id: str, row: Widget, widget: StoredWidget
+) -> list[AppliedOperation]:
+    placements = [
+        node_id
+        for node_id, node in definition["nodes"].items()
+        if node.get("widgetId") == widget_id
+    ]
+    # The widget's content stays out of the log: the changes feed is readable
+    # by anyone who can read the canvas later, including after the widget is
+    # no longer placed, while the widget itself is read through its placements.
+    ops: list[dict[str, Any]] = []
+    if row.props != widget.props or row.schema_version != widget.schema_version:
+        ops += [
+            {"op": "set_props", "id": node_id, "widgetId": widget_id}
+            for node_id in placements
+        ]
+    if row.name != widget.name:
+        ops += [
+            {"op": "rename", "id": node_id, "widgetId": widget_id}
+            for node_id in placements
+        ]
+    return [
+        AppliedOperation(op, [Touch(op["id"], FieldGroup.PROPS)], replay=False)
+        for op in ops
+    ]
 
 
 def applied_touches(applied: list[AppliedOperation]) -> list[Touch]:

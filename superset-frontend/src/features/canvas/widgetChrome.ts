@@ -36,10 +36,5 @@ export const CanvasWidgetChromeContext = createContext<HTMLElement | null>(
   null,
 );
 
-/**
- * Notifies `CanvasGrid` when a `tabs` widget switches its active tab so view-mode
- * layout can shrink or expand to the active tab's content height.
- */
-export const CanvasActiveTabContext = createContext<
-  ((tabsId: string, activeTabId: string) => void) | null
->(null);
+/** A leaf widget card's padding, in size units; matches dashboard tiles. */
+export const CARD_PADDING_UNITS = 4;

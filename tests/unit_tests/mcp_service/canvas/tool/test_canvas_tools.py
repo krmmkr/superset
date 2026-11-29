@@ -27,6 +27,7 @@ import pytest
 from superset.app import SupersetApp
 from superset.canvas.data import PlacementData
 from superset.mcp_service.canvas.tool.get_canvas import _get_canvas_impl
+from superset.models.canvas import Canvas
 
 DAO = "superset.mcp_service.canvas.tool.get_canvas.CanvasDAO"
 BASE_URL = "https://workspace.example/prefix"
@@ -171,32 +172,6 @@ def test_update_canvas_changes_only_given_fields() -> None:
     assert result == {"id": 5, "url": f"{BASE_URL}/canvas/5/", "revision": 4}
 
 
-def test_update_canvas_forwards_css() -> None:
-    import inspect
-    from superset.mcp_service.canvas.tool.update_canvas import (
-        _update_canvas_impl,
-        update_canvas,
-    )
-
-    assert "css" in inspect.signature(update_canvas).parameters
-    with (
-        patch(f"{UPDATE}.CanvasDAO") as dao,
-        patch(f"{UPDATE}.UpdateCanvasCommand") as update,
-    ):
-        dao.find_by_id_or_uuid.return_value = MagicMock(id=5)
-        update.return_value.run.return_value = MagicMock(
-            id=5, url="/canvas/5/", revision=5
-        )
-        result = _update_canvas_impl(
-            "5", {"css": ".canvas-widget { border-radius: 12px; }"}
-        )
-
-    update.assert_called_once_with(
-        5, {"css": ".canvas-widget { border-radius: 12px; }"}
-    )
-    assert result == {"id": 5, "url": f"{BASE_URL}/canvas/5/", "revision": 5}
-
-
 def test_update_canvas_needs_editorship() -> None:
     from superset.commands.canvas.exceptions import CanvasForbiddenError
     from superset.mcp_service.canvas.tool.update_canvas import _update_canvas_impl
@@ -245,8 +220,8 @@ def test_preview_query_matches_the_canvas_request() -> None:
             "metrics": [REVENUE],
             "dimensions": ["country"],
             "filters": [
-                {"expressionType": "SQL", "sqlExpression": "territory IS NOT NULL"},
-                {"subject": "deal_size", "operator": "IN", "comparator": ["Large"]},
+                {"sql": "territory IS NOT NULL"},
+                {"column": "deal_size", "op": "IN", "value": ["Large"]},
             ],
             "orderBy": [{"field": "revenue", "descending": True}],
             "rowLimit": 5,
@@ -323,6 +298,36 @@ def test_preview_warns_about_an_option_with_nothing_to_draw() -> None:
     )
 
 
+def test_preview_refuses_an_option_holding_a_javascript_function() -> None:
+    """Stored before the check existed, it would be drawn as text on the page."""
+    from superset.mcp_service.canvas.tool.preview_widget import _preview_widget_impl
+
+    node = {
+        "widgetType": "echarts",
+        "props": {
+            "dataBinding": {"datasetId": 13, "metrics": [REVENUE]},
+            "echartsOptions": {
+                "series": [{"type": "bar"}],
+                "tooltip": {"formatter": "function (p) { return p.value; }"},
+            },
+        },
+    }
+    with (
+        patch(f"{PREVIEW}.CanvasDAO") as dao,
+        patch(f"{PREVIEW}.run_binding") as run_binding,
+    ):
+        dao.load.return_value = _preview_canvas(node)
+        result, image = _preview_widget_impl(1, "chart", dark=False)
+
+    assert image is None
+    assert result["error_type"] == "WidgetContentError"
+    assert (
+        "echartsOptions.tooltip.formatter is a JavaScript function" in result["error"]
+    )
+    assert "$template" in result["error"]
+    run_binding.assert_not_called()
+
+
 def test_preview_reads_the_widget_a_placement_holds() -> None:
     from superset_core.canvas import StoredWidget
 
@@ -377,11 +382,13 @@ def test_preview_merges_renderer_warnings_and_image() -> None:
         result, image = _preview_widget_impl(1, "chart", dark=True)
 
     assert image == "aGk="
+    assert result["rendered"] is True
     assert result["warnings"] == [
         "The widget's query returned no rows",
         "Tooltip prints [object Object]",
     ]
     assert result["image"] == "attached, 672x600 PNG"
+    assert result["option"] == {"series": []}
 
 
 def test_preview_reports_unknown_placements() -> None:
@@ -403,7 +410,7 @@ def test_create_canvas_draft_returns_a_token_and_a_fragment_url() -> None:
     draft = CanvasDraft(
         token="tok",  # noqa: S106
         owner_id=1,
-        canvas_id=7,
+        canvas=Canvas(id=7, slug="sales"),
         base_revision=3,
         revision=0,
         definition={"version": 1, "root": {}, "nodes": {}},
@@ -414,10 +421,8 @@ def test_create_canvas_draft_returns_a_token_and_a_fragment_url() -> None:
             "superset.mcp_service.canvas.tool.create_canvas_draft."
             "CreateCanvasDraftCommand"
         ) as command,
-        patch("superset.mcp_service.canvas.tool.canvas_draft_common.CanvasDAO") as dao,
     ):
         command.return_value.run.return_value = draft
-        dao.find_by_id.return_value = MagicMock(url="/canvas/sales/")
         result = _create_canvas_draft_impl(7)
 
     assert result["token"] == "tok"  # noqa: S105
@@ -466,7 +471,10 @@ def test_preview_returns_the_query_to_users_who_can_view_queries() -> None:
             patch(f"{PREVIEW}.CanvasDAO") as dao,
             patch(f"{PREVIEW}.run_binding", return_value=data),
             # A LocalProxy would otherwise be patched with an AsyncMock.
-            patch(f"{PREVIEW}.security_manager", new_callable=MagicMock) as security,
+            patch(
+                "superset.mcp_service.canvas.tool.canvas_ops_common.security_manager",
+                new_callable=MagicMock,
+            ) as security,
         ):
             dao.load.return_value = _preview_canvas(node)
             security.can_access.return_value = allowed
@@ -517,7 +525,7 @@ def test_apply_draft_ops_returns_placements_and_what_got_pushed() -> None:
     draft = CanvasDraft(
         token="tok",  # noqa: S106
         owner_id=1,
-        canvas_id=7,
+        canvas=Canvas(id=7, slug="sales"),
         base_revision=3,
         revision=1,
         definition={},
@@ -539,7 +547,6 @@ def test_apply_draft_ops_returns_placements_and_what_got_pushed() -> None:
                 },
             ],
         ),
-        patch("superset.mcp_service.canvas.tool.canvas_draft_common.CanvasDAO"),
     ):
         command.return_value.run.return_value = (
             draft,
@@ -563,7 +570,7 @@ def test_apply_draft_ops_echoes_ids_but_not_props() -> None:
     draft = CanvasDraft(
         token="tok",  # noqa: S106
         owner_id=1,
-        canvas_id=7,
+        canvas=Canvas(id=7, slug="sales"),
         base_revision=3,
         revision=1,
         definition={},
@@ -577,7 +584,6 @@ def test_apply_draft_ops_echoes_ids_but_not_props() -> None:
             f"{DRAFT_TOOL}.render_context",
             return_value={"placements": {}, "gridColumns": {}},
         ),
-        patch("superset.mcp_service.canvas.tool.canvas_draft_common.CanvasDAO"),
     ):
         command.return_value.run.return_value = (draft, [{**op, "id": "markdown"}])
         result = _apply_canvas_draft_ops_impl("tok", 0, [op])
@@ -641,7 +647,7 @@ def test_preview_resolves_the_drafts_authorized_canvas_once() -> None:
     from superset.mcp_service.canvas.tool.preview_widget import _preview_widget_impl
     from superset.models.canvas import Canvas
 
-    draft = MagicMock(canvas_id=7, token="tok")  # noqa: S106
+    draft = MagicMock(canvas=Canvas(id=7, slug="authorized"), token="tok")  # noqa: S106
     draft.definition = _preview_canvas({"widgetId": "saved"})
     draft.resolver.return_value.widgets.return_value = {
         "saved": MagicMock(widget_type="markdown", props={})
@@ -650,15 +656,17 @@ def test_preview_resolves_the_drafts_authorized_canvas_once() -> None:
         patch(f"{PREVIEW}.load_draft", return_value=draft) as load,
         patch(f"{PREVIEW}.CanvasDAO") as dao,
     ):
-        dao.find_by_id.return_value = Canvas(id=7, slug="authorized")
-        result, image = _preview_widget_impl(999, "chart", False, "tok")
+        result, image = _preview_widget_impl(7, "chart", False, "tok")
+        elsewhere, _ = _preview_widget_impl(999, "chart", False, "tok")
 
-    load.assert_called_once_with("tok")
-    dao.find_by_id.assert_called_once_with(7)
+    load.assert_called_with("tok")
+    dao.find_by_id.assert_not_called()
     dao.find_by_id_or_uuid.assert_not_called()
     assert result["canvas_id"] == 7
     assert result["url"] == f"{BASE_URL}/canvas/authorized/#draft=tok"
     assert image is None
+    # A token reads only the canvas it belongs to; naming another refuses.
+    assert elsewhere["error_type"] == "DraftUnavailable"
 
 
 @pytest.mark.parametrize(
@@ -712,6 +720,10 @@ def test_preview_failures_survive_the_response_schema(
         ) as query,
         patch(f"{PREVIEW}.current_app") as app,
         patch(f"{PREVIEW}._render", return_value={"error": "Invalid chart"}),
+        patch(
+            "superset.mcp_service.canvas.tool.canvas_ops_common.can_view_query",
+            return_value=False,
+        ),
     ):
         dao.find_by_id_or_uuid.return_value = (
             None if failure == "missing_canvas" else Canvas(id=7, slug="sales")
@@ -741,24 +753,20 @@ def test_discard_returns_published_canvas_url_only_after_authorized_load() -> No
     from superset.models.canvas import Canvas
 
     module = "superset.mcp_service.canvas.tool.delete_canvas_draft"
-    with (
-        patch(f"{module}.load_draft") as load,
-        patch(f"{module}.DeleteCanvasDraftCommand") as command,
-        patch(f"{module}.CanvasDAO") as dao,
-    ):
-        load.return_value.canvas_id = 7
-        dao.find_by_id.return_value = Canvas(id=7, slug="sales")
+    with patch(f"{module}.DeleteCanvasDraftCommand") as command:
+        command.return_value.run.return_value = MagicMock(
+            canvas_id=7, canvas=Canvas(id=7, slug="sales")
+        )
         assert _delete_canvas_draft_impl("tok") == {
             "canvas_id": 7,
             "url": f"{BASE_URL}/canvas/sales/",
         }
         command.assert_called_once_with("tok")
-        command.reset_mock()
-        load.side_effect = CanvasDraftNotFoundError()
+        command.return_value.run.assert_called_once_with()
+        command.return_value.run.side_effect = CanvasDraftNotFoundError()
         result = _delete_canvas_draft_impl("tok")
         assert set(result) == {"error", "error_type"}
         assert result["error_type"] == "DraftUnavailable"
-        command.assert_not_called()
 
 
 @pytest.mark.parametrize("preview", [False, True])
@@ -862,7 +870,43 @@ def test_preview_security_errors_stop_before_query_and_render(
     assert image is None
     payload = PreviewWidgetResponse.model_validate(result).model_dump()
     assert payload["error_type"] == expected
-    assert payload["error"] == f"The widget's query failed: {denied}"
+    assert payload["error"] == (
+        "The widget's dataset does not exist, or you have no access to it."
+        if expected == "DatasetNotAccessible"
+        else f"The widget's query was refused ({reason})."
+    )
+    assert "access to this dataset" not in payload["error"]
     assert payload["url"] == f"{BASE_URL}/canvas/sales/"
     assert payload["canvas_id"] == 7
     assert not {"sample_rows", "row_count", "query", "image", "option"} & payload.keys()
+
+
+@pytest.mark.parametrize("view_query", [True, False])
+def test_preview_shows_driver_errors_only_to_who_can_view_the_query(
+    view_query: bool,
+) -> None:
+    from superset.mcp_service.canvas.tool.preview_widget import _preview_widget_impl
+
+    node = {
+        "widgetType": "metric-tile",
+        "props": {"dataBinding": {"datasetId": 13, "metrics": [REVENUE]}},
+    }
+    failure = RuntimeError("no such column: secret in SELECT secret FROM payroll")
+    with (
+        patch(f"{PREVIEW}.CanvasDAO") as dao,
+        patch(f"{PREVIEW}.run_binding", side_effect=failure),
+        patch(
+            "superset.mcp_service.canvas.tool.canvas_ops_common.security_manager",
+            new_callable=MagicMock,
+        ) as security,
+    ):
+        dao.load.return_value = _preview_canvas(node)
+        security.can_access.return_value = view_query
+        result, _ = _preview_widget_impl(1, "chart", dark=False)
+
+    assert result["error_type"] == "QueryError"
+    assert result["error"] == (
+        "The widget's query failed: An error occurred while fetching the data."
+        if view_query
+        else "The widget's query failed."
+    )

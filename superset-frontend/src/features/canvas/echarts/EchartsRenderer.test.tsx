@@ -16,33 +16,40 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import type { canvas as canvasApi } from '@apache-superset/core';
-import { render, screen, waitFor } from 'spec/helpers/testing-library';
+import type { CanvasRendererProps } from 'src/core/canvas/types';
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from 'spec/helpers/testing-library';
 import EchartsRenderer from './EchartsRenderer';
 
-const mockOnHandlers: Record<string, (params: { name?: unknown }) => void> = {};
+const mockRows = {
+  rows: [{ x: 1 }] as Record<string, unknown>[],
+  loading: false,
+  error: undefined as string | undefined,
+};
 
 jest.mock('../useWidgetRows', () => ({
   ...jest.requireActual('../useWidgetRows'),
   useWidgetRows: () => ({
-    rows: [],
-    loading: false,
+    ...mockRows,
     query: 'SELECT 1',
     language: 'sql',
     datasource: '13__table',
+    retry: jest.fn(),
   }),
 }));
 
+const mockSetOption = jest.fn();
+
 jest.mock('echarts', () => ({
   init: () => ({
-    setOption: jest.fn(),
+    setOption: mockSetOption,
     dispose: jest.fn(),
     resize: jest.fn(),
-    on: jest.fn(
-      (event: string, handler: (params: { name?: unknown }) => void) => {
-        mockOnHandlers[event] = handler;
-      },
-    ),
+    on: jest.fn(),
     off: jest.fn(),
   }),
 }));
@@ -57,7 +64,7 @@ const widget = {
   customizations: [],
   colors: { labelColors: {} },
   refreshKey: 0,
-} as unknown as canvasApi.CanvasWidgetProps;
+} as unknown as CanvasRendererProps;
 
 test('the chart opts its canvas out of the widget drag', () => {
   // ECharts paints its own drag targets -- a dataZoom slider, a brush, graph
@@ -72,34 +79,80 @@ test('the chart opts its canvas out of the widget drag', () => {
   );
 });
 
-test('clicking a bar toggles cross-filter via setCrossFilter with datasetId and values', async () => {
-  delete mockOnHandlers.click;
-  const setCrossFilter = jest.fn();
+beforeEach(() => {
+  mockSetOption.mockClear();
+  Object.assign(mockRows, {
+    rows: [{ x: 1 }],
+    loading: false,
+    error: undefined,
+  });
+});
+
+test('a chart still loading shows a placeholder, not a blank box', () => {
+  Object.assign(mockRows, { rows: [], loading: true });
+  render(<EchartsRenderer {...widget} />, { useRedux: true, useRouter: true });
+
+  expect(screen.getByTestId('canvas-widget-loading')).toBeInTheDocument();
+});
+
+test('a chart with no rows says so', () => {
+  Object.assign(mockRows, { rows: [] });
   render(
     <EchartsRenderer
       {...widget}
-      props={{
-        crossFilter: true,
-        dataBinding: {
-          datasetId: 13,
-          dimensions: ['territory'],
-          metrics: ['sales'],
-        },
-        echartsOptions: {},
-      }}
-      setCrossFilter={setCrossFilter}
+      filters={[{ filterNodeId: 'f', value: { values: ['EMEA'] } }]}
     />,
     { useRedux: true, useRouter: true },
   );
 
-  await waitFor(() => expect(mockOnHandlers.click).toBeDefined());
-  mockOnHandlers.click({ name: 'EMEA' });
-  expect(setCrossFilter).toHaveBeenCalledWith({
-    datasetId: 13,
-    column: 'territory',
-    values: ['EMEA'],
+  expect(
+    screen.getByText('No results for the current filters'),
+  ).toBeInTheDocument();
+});
+
+test('a failed query keeps its message behind Details', () => {
+  Object.assign(mockRows, { rows: [], error: 'column "x" does not exist' });
+  render(<EchartsRenderer {...widget} />, { useRedux: true, useRouter: true });
+
+  expect(screen.getByRole('alert')).toHaveTextContent(
+    "This widget's data couldn't be loaded.",
+  );
+  expect(screen.queryByText('column "x" does not exist')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Details' }));
+  expect(screen.getByText('column "x" does not exist')).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+});
+
+const drawnTooltip = async (echartsOptions: Record<string, unknown>) => {
+  render(<EchartsRenderer {...widget} props={{ echartsOptions }} />, {
+    useRedux: true,
+    useRouter: true,
+  });
+  await waitFor(() => expect(mockSetOption).toHaveBeenCalled());
+  return mockSetOption.mock.lastCall?.[0].tooltip;
+};
+
+// Canvas cells and groups clip their overflow. Rich-text tooltips are drawn
+// on the chart's own canvas, and ECharts confines them to the chart when
+// `confine` is unset, so a tooltip never spills past the chart into the
+// cell's clipped overflow.
+test('the drawn tooltip is rich text left to ECharts confinement', async () => {
+  const tooltip = await drawnTooltip({ tooltip: { trigger: 'axis' } });
+
+  expect(tooltip).toMatchObject({ trigger: 'axis', renderMode: 'richText' });
+  expect(tooltip).not.toHaveProperty('confine');
+});
+
+test('every drawn tooltip of an array is rich text', async () => {
+  const tooltips = await drawnTooltip({
+    tooltip: [{ trigger: 'axis' }, { trigger: 'item' }],
   });
 
-  mockOnHandlers.click({ name: 'EMEA' });
-  expect(setCrossFilter).toHaveBeenLastCalledWith(undefined);
+  expect(tooltips).toEqual([
+    expect.objectContaining({ trigger: 'axis', renderMode: 'richText' }),
+    expect.objectContaining({ trigger: 'item', renderMode: 'richText' }),
+  ]);
+  tooltips.forEach((tooltip: Record<string, unknown>) =>
+    expect(tooltip).not.toHaveProperty('confine'),
+  );
 });

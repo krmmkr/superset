@@ -17,18 +17,48 @@
  * under the License.
  */
 
+import { GenericDataType } from '@apache-superset/core/common';
 import { SupersetClient } from '@superset-ui/core';
 import { DRAFT_TOKEN_HEADER, VERSION_HEADER } from '../useCanvasDefinition';
 import type { DataRow } from './resolveBindings';
+
+/** Mirrors `ColumnOperator` in `superset/widgets/controls.py`. */
+export type ColumnFilterOperator =
+  | '='
+  | '!='
+  | '>'
+  | '>='
+  | '<'
+  | '<='
+  | 'LIKE'
+  | 'NOT LIKE'
+  | 'ILIKE'
+  | 'NOT ILIKE'
+  | 'IN'
+  | 'NOT IN'
+  | 'IS NULL'
+  | 'IS NOT NULL'
+  | 'IS TRUE'
+  | 'IS FALSE'
+  | 'TEMPORAL_RANGE';
+
+type FilterScalar = string | number | boolean;
+
+/** A fixed filter of a binding: on one column, or a free SQL predicate. */
+export type BindingFilter =
+  | {
+      column: string;
+      op: ColumnFilterOperator;
+      value?: FilterScalar | FilterScalar[];
+    }
+  | { sql: string; clause?: 'WHERE' | 'HAVING' };
 
 /** A widget's `dataBinding` prop: the query the server runs for it. */
 export interface DataBinding {
   datasetId: number;
   metrics: unknown[];
   dimensions?: string[];
-  timeGrain?: string;
-  timeGrainColumn?: string;
-  filters?: Record<string, unknown>[];
+  filters?: BindingFilter[];
   rowLimit?: number;
   orderBy?: { field: string; descending?: boolean }[];
 }
@@ -40,16 +70,6 @@ export interface SelectFilterValue {
   values: string[];
 }
 
-/** The value a `filter.date_range` widget publishes to the widgets in its scope. */
-export interface DateRangeFilterValue {
-  datasetId: number;
-  column: string;
-  op: 'TEMPORAL_RANGE';
-  timeRange: string;
-}
-
-export type RuntimeFilterValue = SelectFilterValue | DateRangeFilterValue;
-
 const isSelectFilterValue = (value: unknown): value is SelectFilterValue =>
   typeof value === 'object' &&
   value !== null &&
@@ -57,52 +77,58 @@ const isSelectFilterValue = (value: unknown): value is SelectFilterValue =>
   typeof (value as SelectFilterValue).column === 'string' &&
   Array.isArray((value as SelectFilterValue).values);
 
-const isDateRangeFilterValue = (
-  value: unknown,
-): value is DateRangeFilterValue =>
-  typeof value === 'object' &&
-  value !== null &&
-  typeof (value as DateRangeFilterValue).datasetId === 'number' &&
-  typeof (value as DateRangeFilterValue).column === 'string' &&
-  (value as DateRangeFilterValue).op === 'TEMPORAL_RANGE' &&
-  typeof (value as DateRangeFilterValue).timeRange === 'string' &&
-  (value as DateRangeFilterValue).timeRange.length > 0;
-
 /**
- * The filter values reaching a widget, sent with its data request.
+ * The select filter values reaching a widget, sent with its data request.
  * The server applies those on the binding's own dataset.
  */
 export function runtimeFilters(
   filters: { value: unknown }[],
-): RuntimeFilterValue[] {
-  const result: RuntimeFilterValue[] = [];
-  for (const filter of filters) {
-    const items = Array.isArray(filter.value) ? filter.value : [filter.value];
-    for (const value of items) {
-      if (isSelectFilterValue(value) && value.values.length > 0) {
-        result.push({
-          datasetId: value.datasetId,
-          column: value.column,
-          values: value.values,
-        });
-      } else if (isDateRangeFilterValue(value)) {
-        result.push({
-          datasetId: value.datasetId,
-          column: value.column,
-          op: 'TEMPORAL_RANGE',
-          timeRange: value.timeRange,
-        });
-      }
-    }
-  }
-  return result;
+): SelectFilterValue[] {
+  return filters
+    .map(filter => filter.value)
+    .filter(isSelectFilterValue)
+    .filter(value => value.values.length > 0)
+    .map(({ datasetId, column, values }) => ({ datasetId, column, values }));
 }
 
 export interface PlacementData {
+  /** Temporal values arrive as epoch ms and are turned into date strings. */
   rows: DataRow[];
+  /** Each column's type, by name. */
+  coltypes?: Record<string, GenericDataType>;
   /** The query that ran; only for users who can view queries. */
   query?: string;
   language?: string;
+}
+
+/**
+ * An epoch-ms timestamp as the UTC date it stands for: `2024-01-31`, with the
+ * time only when it has one.
+ */
+export const formatTemporal = (value: unknown): unknown => {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return value;
+  const iso = new Date(value).toISOString();
+  return iso.endsWith('T00:00:00.000Z')
+    ? iso.slice(0, 10)
+    : iso.slice(0, 19).replace('T', ' ');
+};
+
+/** `rows` with every temporal column's values as dates rather than numbers. */
+export function withTemporalValues(
+  rows: DataRow[],
+  coltypes: Record<string, GenericDataType> = {},
+): DataRow[] {
+  const temporal = Object.keys(coltypes).filter(
+    name => coltypes[name] === GenericDataType.Temporal,
+  );
+  if (temporal.length === 0) return rows;
+  return rows.map(row => {
+    const next = { ...row };
+    temporal.forEach(name => {
+      if (name in next) next[name] = formatTemporal(next[name]);
+    });
+    return next;
+  });
 }
 
 /**
@@ -115,21 +141,13 @@ export async function fetchPlacementData({
   draftToken,
   versionUuid,
   filters,
-  timeGrain,
-  dimension,
-  metric,
-  templateParams,
 }: {
   canvasId: number;
   placementId: string;
   draftToken?: string;
   /** Read the placement as this version saved it. */
   versionUuid?: string;
-  filters: RuntimeFilterValue[];
-  timeGrain?: string;
-  dimension?: string;
-  metric?: string;
-  templateParams?: Record<string, unknown>;
+  filters: SelectFilterValue[];
 }): Promise<PlacementData> {
   const headers = {
     ...(draftToken ? { [DRAFT_TOKEN_HEADER]: draftToken } : {}),
@@ -140,19 +158,13 @@ export async function fetchPlacementData({
       placementId,
     )}/data`,
     headers,
-    jsonPayload: {
-      runtime_filters: filters,
-      ...(timeGrain ? { time_grain: timeGrain } : {}),
-      ...(dimension ? { dimension } : {}),
-      ...(metric ? { metric } : {}),
-      ...(templateParams && Object.keys(templateParams).length > 0
-        ? { template_params: templateParams }
-        : {}),
-    },
+    jsonPayload: { runtime_filters: filters },
   });
   const dataset = json?.result?.datasets?.[0];
+  const coltypes = dataset?.coltypes ?? {};
   return {
-    rows: dataset?.inline_data ?? [],
+    rows: withTemporalValues(dataset?.inline_data ?? [], coltypes),
+    coltypes,
     query: dataset?.query,
     language: dataset?.language,
   };

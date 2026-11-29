@@ -19,16 +19,24 @@
 
 import { ReactNode, useContext, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { fireEvent, render, screen } from 'spec/helpers/testing-library';
+import {
+  fireEvent,
+  render as baseRender,
+  screen,
+} from 'spec/helpers/testing-library';
 import CanvasGridSurface, { stepsAside } from './CanvasGridSurface';
 import { CanvasWidgetChromeContext } from './widgetChrome';
-import { CanvasDragProvider } from './useCanvasDrag';
+import { CanvasDragProvider, useCanvasDrag } from './useCanvasDrag';
 import {
   CanvasSelectionContext,
   useCanvasSelectionState,
 } from './useCanvasSelection';
 import { RESIZE_CORNERS } from './gridGeometry';
 import type { GridPlacement, SpanConstraints } from './types';
+
+// The layout hook reports gestures through redux.
+const render: typeof baseRender = (ui, options) =>
+  baseRender(ui, { useRedux: true, ...options });
 
 // jsdom lays nothing out, so the grid is told how wide it is: 1000px over 24
 // columns with 16px gaps gives a 42.33px column pitch and a 56px row pitch.
@@ -234,12 +242,16 @@ test('dragging a widget persists the cells it was dropped on', () => {
 
   drag(handles('Move widget')[0], COL_PITCH * 4, ROW_PITCH * 2);
 
-  expect(onPlace).toHaveBeenCalledWith('kpi', {
-    col: 5,
-    row: 3,
-    colSpan: 6,
-    rowSpan: 4,
-  });
+  expect(onPlace).toHaveBeenCalledWith(
+    'kpi',
+    {
+      col: 5,
+      row: 3,
+      colSpan: 6,
+      rowSpan: 4,
+    },
+    expect.anything(),
+  );
 });
 
 test('resizing a widget persists the new spans and leaves its origin alone', () => {
@@ -247,12 +259,16 @@ test('resizing a widget persists the new spans and leaves its origin alone', () 
 
   drag(corners(onPlace.container)[0], COL_PITCH * 3, ROW_PITCH);
 
-  expect(onPlace).toHaveBeenCalledWith('kpi', {
-    col: 1,
-    row: 1,
-    colSpan: 9,
-    rowSpan: 5,
-  });
+  expect(onPlace).toHaveBeenCalledWith(
+    'kpi',
+    {
+      col: 1,
+      row: 1,
+      colSpan: 9,
+      rowSpan: 5,
+    },
+    expect.anything(),
+  );
 });
 
 test('a resize stops at the span limits the widget declares', () => {
@@ -260,12 +276,16 @@ test('a resize stops at the span limits the widget declares', () => {
 
   drag(corners(onPlace.container)[0], COL_PITCH * 10, 0);
 
-  expect(onPlace).toHaveBeenCalledWith('kpi', {
-    col: 1,
-    row: 1,
-    colSpan: 8,
-    rowSpan: 4,
-  });
+  expect(onPlace).toHaveBeenCalledWith(
+    'kpi',
+    {
+      col: 1,
+      row: 1,
+      colSpan: 8,
+      rowSpan: 4,
+    },
+    expect.anything(),
+  );
 });
 
 test('a gesture too small to reach the next cell changes nothing', () => {
@@ -308,12 +328,16 @@ test('arrow keys move a widget a cell at a time', () => {
 
   fireEvent.keyDown(handles('Move widget')[0], { key: 'ArrowRight' });
 
-  expect(onPlace).toHaveBeenCalledWith('kpi', {
-    col: 2,
-    row: 1,
-    colSpan: 6,
-    rowSpan: 4,
-  });
+  expect(onPlace).toHaveBeenCalledWith(
+    'kpi',
+    {
+      col: 2,
+      row: 1,
+      colSpan: 6,
+      rowSpan: 4,
+    },
+    expect.anything(),
+  );
 });
 
 test('arrow keys on the resize corner resize a cell at a time', () => {
@@ -321,12 +345,16 @@ test('arrow keys on the resize corner resize a cell at a time', () => {
 
   fireEvent.keyDown(corners(onPlace.container)[0], { key: 'ArrowDown' });
 
-  expect(onPlace).toHaveBeenCalledWith('kpi', {
-    col: 1,
-    row: 1,
-    colSpan: 6,
-    rowSpan: 5,
-  });
+  expect(onPlace).toHaveBeenCalledWith(
+    'kpi',
+    {
+      col: 1,
+      row: 1,
+      colSpan: 6,
+      rowSpan: 5,
+    },
+    expect.anything(),
+  );
 });
 
 test('a non-primary button does not start a gesture', () => {
@@ -361,12 +389,16 @@ test('the drop lands where the pointer was released, not where it last moved', (
   // The pointer travels further before the release reports its own position.
   pointer(handle, 'pointerup', { clientX: COL_PITCH * 5, clientY: 0 });
 
-  expect(onPlace).toHaveBeenCalledWith('kpi', {
-    col: 6,
-    row: 1,
-    colSpan: 6,
-    rowSpan: 4,
-  });
+  expect(onPlace).toHaveBeenCalledWith(
+    'kpi',
+    {
+      col: 6,
+      row: 1,
+      colSpan: 6,
+      rowSpan: 4,
+    },
+    expect.anything(),
+  );
 });
 
 test('a cancel from a different pointer leaves the gesture alone', () => {
@@ -392,12 +424,16 @@ test('a cancel from a different pointer leaves the gesture alone', () => {
     clientY: 0,
   });
 
-  expect(onPlace).toHaveBeenCalledWith('kpi', {
-    col: 5,
-    row: 1,
-    colSpan: 6,
-    rowSpan: 4,
-  });
+  expect(onPlace).toHaveBeenCalledWith(
+    'kpi',
+    {
+      col: 5,
+      row: 1,
+      colSpan: 6,
+      rowSpan: 4,
+    },
+    expect.anything(),
+  );
 });
 
 test('a write landing mid-gesture does not move the ground under the pointer', () => {
@@ -418,12 +454,16 @@ test('a write landing mid-gesture does not move the ground under the pointer', (
   pointer(handle, 'pointerup', { clientX: 0, clientY: ROW_PITCH * 2 });
 
   // The drop is two rows from where the user grabbed it, not from row 9.
-  expect(onPlace).toHaveBeenCalledWith('kpi', {
-    col: 1,
-    row: 3,
-    colSpan: 6,
-    rowSpan: 4,
-  });
+  expect(onPlace).toHaveBeenCalledWith(
+    'kpi',
+    {
+      col: 1,
+      row: 3,
+      colSpan: 6,
+      rowSpan: 4,
+    },
+    expect.anything(),
+  );
 });
 
 test('a click on a handle does not revert a write that landed mid-hold', () => {
@@ -492,12 +532,16 @@ test('a second pointer cannot steal a live gesture', () => {
   });
 
   expect(onPlace).toHaveBeenCalledTimes(1);
-  expect(onPlace).toHaveBeenCalledWith('kpi', {
-    col: 5,
-    row: 1,
-    colSpan: 6,
-    rowSpan: 4,
-  });
+  expect(onPlace).toHaveBeenCalledWith(
+    'kpi',
+    {
+      col: 5,
+      row: 1,
+      colSpan: 6,
+      rowSpan: 4,
+    },
+    expect.anything(),
+  );
 });
 
 /** A widget holding its own state, as filter.select and tabs do. */
@@ -558,12 +602,16 @@ test('a gesture is released when editing stops mid-drag', () => {
   onPlace.setEditable(true);
   drag(handles('Move widget')[0], COL_PITCH * 4, 0);
 
-  expect(onPlace).toHaveBeenCalledWith('kpi', {
-    col: 5,
-    row: 1,
-    colSpan: 6,
-    rowSpan: 4,
-  });
+  expect(onPlace).toHaveBeenCalledWith(
+    'kpi',
+    {
+      col: 5,
+      row: 1,
+      colSpan: 6,
+      rowSpan: 4,
+    },
+    expect.anything(),
+  );
 });
 
 test('a gesture is released when its node stops being placeable', () => {
@@ -584,12 +632,16 @@ test('a gesture is released when its node stops being placeable', () => {
   expect(screen.queryByTestId('canvas-drop-preview')).not.toBeInTheDocument();
   // The surviving widget is still draggable.
   drag(handles('Move widget')[0], 0, ROW_PITCH);
-  expect(onPlace).toHaveBeenCalledWith('trend', {
-    col: 1,
-    row: 10,
-    colSpan: 24,
-    rowSpan: 8,
-  });
+  expect(onPlace).toHaveBeenCalledWith(
+    'trend',
+    {
+      col: 1,
+      row: 10,
+      colSpan: 24,
+      rowSpan: 8,
+    },
+    expect.anything(),
+  );
 });
 
 test('a gesture is released when its node moves to another grid', () => {
@@ -616,60 +668,117 @@ test('a gesture is released when its node moves to another grid', () => {
   expect(screen.queryByTestId('canvas-drop-preview')).not.toBeInTheDocument();
   // And this grid still works.
   drag(handles('Move widget')[0], 0, ROW_PITCH);
-  expect(onPlace).toHaveBeenCalledWith('trend', {
-    col: 1,
-    row: 10,
-    colSpan: 24,
-    rowSpan: 8,
+  expect(onPlace).toHaveBeenCalledWith(
+    'trend',
+    {
+      col: 1,
+      row: 10,
+      colSpan: 24,
+      rowSpan: 8,
+    },
+    expect.anything(),
+  );
+});
+
+test('an abandoned gesture lets the shared drag state go too', () => {
+  // The canvas-wide half of the gesture: without it every widget keeps its
+  // drag outline after the gesture it belonged to is gone.
+  const DragProbe = () => (
+    <span data-test="drag-probe">{String(useCanvasDrag().dragging)}</span>
+  );
+  const grid = (live: Record<string, GridPlacement>) => (
+    <CanvasDragProvider>
+      <CanvasGridSurface
+        parentId="root"
+        onMove={jest.fn()}
+        onSwap={jest.fn()}
+        onRemove={jest.fn()}
+        childIds={Object.keys(live)}
+        columns={24}
+        gap={16}
+        rowUnit={40}
+        placements={live}
+        layouts={live}
+        constraints={{}}
+        editable
+        depth={0}
+        onPlace={jest.fn()}
+        renderNode={nodeId => <div>{`widget ${nodeId}`}</div>}
+      />
+      <DragProbe />
+    </CanvasDragProvider>
+  );
+  const { rerender } = render(grid(placements));
+  pointer(handles('Move widget')[0], 'pointerdown', {
+    button: 0,
+    clientX: 0,
+    clientY: 0,
   });
+  pointer(handles('Move widget')[0], 'pointermove', {
+    clientX: COL_PITCH * 4,
+    clientY: 0,
+  });
+  expect(screen.getByTestId('drag-probe')).toHaveTextContent('true');
+
+  rerender(grid({ trend: placements.trend }));
+
+  expect(screen.getByTestId('drag-probe')).toHaveTextContent('false');
 });
 
-const gripTop = () => getComputedStyle(handles('Move widget')[0]).top;
+const gripStyle = () => getComputedStyle(handles('Move widget')[0]);
+const removeStyle = () =>
+  getComputedStyle(screen.getAllByRole('button', { name: 'Remove widget' })[0]);
 
-test("a root grid's grip sits in the widget's top left", () => {
-  // The grip and the north-west resize corner share that corner, so the grip
-  // clears the corner's 4 units and matches its `top: 0`. Its own box stays a
-  // `sizeUnit * 8` square, the same as the controls on the other side, so the
-  // two sides read as one row across the top of the widget.
+test("a root grid's handles cluster in the widget's top right", () => {
+  // Centred on the title row (8 units) and 6 units square: the remove button
+  // 4 units in from the right edge, the grip a unit left of it. Nothing of
+  // the widget's is up there while editing, and the title on the left is
+  // never under either.
   renderSurface();
-  const grip = getComputedStyle(handles('Move widget')[0]);
 
-  expect(grip.top).toBe('0px');
-  expect(grip.left).toBe('16px');
-  expect(grip.height).toBe('32px');
-  expect(grip.width).toBe('32px');
+  expect(removeStyle().top).toBe('4px');
+  expect(removeStyle().right).toBe('16px');
+  expect(removeStyle().width).toBe('24px');
+  expect(removeStyle().height).toBe('24px');
+  expect(gripStyle().top).toBe('4px');
+  expect(gripStyle().right).toBe('44px');
+  expect(gripStyle().width).toBe('24px');
+  expect(gripStyle().height).toBe('24px');
 });
 
-/** Nested, and sitting right where the container's own grip is. */
+/** Nested, and sitting right where the container's own handles are. */
 const underContainerHandles = {
   live: { wide: { col: 1, row: 1, colSpan: 24, rowSpan: 4 } },
   childIds: ['wide'],
   depth: 1,
 };
 
-test("a nested grid offsets the handles that land on its container's", () => {
-  // A container's box begins where its first row of children does and its
-  // grip paints last, so sharing the top-left spot would let the container's
-  // grip swallow clicks meant for the child's.
+test("a nested grid moves its handles clear of its container's", () => {
+  // A container's box ends where its first row's last child does and its
+  // handles paint last, so sharing the top-right spot would let them swallow
+  // clicks meant for the child's. The child's cluster moves one cluster's
+  // width left of it rather than down, so the handles stay level with the
+  // title.
   renderSurface(underContainerHandles);
 
-  expect(gripTop()).toBe('36px');
+  expect(gripStyle().top).toBe('4px');
+  expect(removeStyle().right).toBe('72px');
+  expect(gripStyle().right).toBe('100px');
 });
 
-test('a nested widget clear of that grip keeps its own at the top', () => {
-  // Further along the row, so nothing of the container's is up there to
-  // clear. Stepping down anyway strands the handles in the middle of the
-  // widget -- which is what a nested KPI tile looked like.
+test('a nested widget clear of that corner keeps its handles in its own', () => {
+  // Short of the container's last column, so nothing of the container's is
+  // up there to clear.
   renderSurface({
     live: { beside: { col: 7, row: 1, colSpan: 6, rowSpan: 4 } },
     childIds: ['beside'],
     depth: 1,
   });
 
-  expect(gripTop()).toBe('0px');
+  expect(gripStyle().right).toBe('44px');
 });
 
-test('a nested widget below the first row keeps its handles at the top', () => {
+test('a nested widget below the first row keeps its handles in its corner', () => {
   // The container's handles are at the top of its box; a child further down
   // is nowhere near them, however wide it is.
   renderSurface({
@@ -678,23 +787,21 @@ test('a nested widget below the first row keeps its handles at the top', () => {
     depth: 1,
   });
 
-  expect(gripTop()).toBe('0px');
+  expect(gripStyle().right).toBe('44px');
 });
 
 test('a nested handle stays inside a short widget', () => {
-  // A one-row widget renders 40px tall. An unclamped depth offset would put
-  // the grip at 36px plus its own box, i.e. over the widget below -- where it
-  // would take presses meant for that one.
+  // A one-row widget renders 40px tall. Stepping the handles down would put
+  // them over the widget below, where they would take presses meant for that
+  // one; stepping them left keeps them on the widget's top edge.
   renderSurface({
     live: { short: { col: 1, row: 1, colSpan: 24, rowSpan: 1 } },
     childIds: ['short'],
     depth: 1,
   });
 
-  const top = Number.parseInt(gripTop(), 10);
-  expect(top).toBeGreaterThan(0);
-  // Its own box has to fit below the offset, inside the 40px widget.
-  expect(top).toBeLessThanOrEqual(40 - 7 * 4);
+  expect(gripStyle().top).toBe('4px');
+  expect(gripStyle().right).toBe('100px');
 });
 
 test('a hidden handle does not take presses', () => {
@@ -713,7 +820,8 @@ const cornerBottom = (container: HTMLElement, corner = 'se') =>
 test("the root grid's resize corner sits on the widget's own corner", () => {
   const onPlace = renderSurface();
 
-  expect(cornerBottom(onPlace.container)).toBe('0px');
+  // On the widget's frame, which sits 2 units outside its box.
+  expect(cornerBottom(onPlace.container)).toBe('-8px');
 });
 
 test("a nested grid lifts its resize corner clear of its container's", () => {
@@ -722,7 +830,8 @@ test("a nested grid lifts its resize corner clear of its container's", () => {
   const onPlace = renderSurface({ depth: 1 });
 
   const bottom = Number.parseInt(cornerBottom(onPlace.container), 10);
-  expect(bottom).toBeGreaterThan(0);
+  // Not on the container's, which sits on its frame at -8px.
+  expect(bottom).toBeGreaterThan(-8);
   // Still inside the widget, like the grip offsets above.
   expect(bottom).toBeLessThan(placements.kpi.rowSpan * 40);
 });
@@ -742,12 +851,16 @@ test('a drag follows the content when it scrolls under the pointer', () => {
   // Released at the same screen position, two rows further down the content.
   pointer(handle, 'pointerup', { clientX: 0, clientY: 0 });
 
-  expect(onPlace).toHaveBeenCalledWith('kpi', {
-    col: 1,
-    row: 3,
-    colSpan: 6,
-    rowSpan: 4,
-  });
+  expect(onPlace).toHaveBeenCalledWith(
+    'kpi',
+    {
+      col: 1,
+      row: 3,
+      colSpan: 6,
+      rowSpan: 4,
+    },
+    expect.anything(),
+  );
 });
 
 test('each widget wrapper is marked so the innermost one can be detected', () => {
@@ -793,6 +906,7 @@ test('a drop onto one widget exchanges places with it, before the drop', () => {
     'trend',
     // 'trend' keeps its own size in the slot 'kpi' left.
     { col: 1, row: 1, colSpan: 24, rowSpan: 8 },
+    'drag',
   );
 });
 
@@ -849,12 +963,16 @@ test('a release inside the sticky band lands on the cell that was shown', () => 
 
   pointer(handle, 'pointerup', { clientX: 0, clientY: boundary + 2 });
 
-  expect(onPlace).toHaveBeenCalledWith('kpi', {
-    col: 1,
-    row: 3,
-    colSpan: 6,
-    rowSpan: 4,
-  });
+  expect(onPlace).toHaveBeenCalledWith(
+    'kpi',
+    {
+      col: 1,
+      row: 3,
+      colSpan: 6,
+      rowSpan: 4,
+    },
+    expect.anything(),
+  );
 });
 
 test('a drop that only partly covers a widget still trades with it', () => {
@@ -883,6 +1001,7 @@ test('a drop that only partly covers a widget still trades with it', () => {
     { col: 1, row: 9, colSpan: 6, rowSpan: 4 },
     'trend',
     { col: 1, row: 1, colSpan: 24, rowSpan: 8 },
+    expect.anything(),
   );
 });
 
@@ -922,12 +1041,16 @@ test('a drop straddling two widgets pushes them down instead', () => {
   const handle = handles('Move widget')[0];
   drag(handle, 0, ROW_PITCH * 3);
 
-  expect(onPlace).toHaveBeenCalledWith('a', {
-    col: 1,
-    row: 4,
-    colSpan: 24,
-    rowSpan: 2,
-  });
+  expect(onPlace).toHaveBeenCalledWith(
+    'a',
+    {
+      col: 1,
+      row: 4,
+      colSpan: 24,
+      rowSpan: 2,
+    },
+    expect.anything(),
+  );
 });
 
 test('neighbours go back when a gesture is abandoned', () => {
@@ -970,12 +1093,16 @@ test('the widget body itself can be dragged in a plan', () => {
   pointer(body, 'pointermove', { clientX: COL_PITCH * 4, clientY: 0 });
   pointer(body, 'pointerup', { clientX: COL_PITCH * 4, clientY: 0 });
 
-  expect(onPlace).toHaveBeenCalledWith('kpi', {
-    col: 5,
-    row: 1,
-    colSpan: 6,
-    rowSpan: 4,
-  });
+  expect(onPlace).toHaveBeenCalledWith(
+    'kpi',
+    {
+      col: 5,
+      row: 1,
+      colSpan: 6,
+      rowSpan: 4,
+    },
+    expect.anything(),
+  );
 });
 
 /** Widgets lift while being dragged, which is how "is it dragging" is read. */
@@ -1090,12 +1217,16 @@ test('the body is not a drag source on a published canvas', () => {
 const recover = (onPlace: jest.Mock & { container: HTMLElement }) => {
   drag(handles('Move widget')[1], 0, ROW_PITCH * 2);
 
-  expect(onPlace).toHaveBeenCalledWith('trend', {
-    col: 1,
-    row: 11,
-    colSpan: 24,
-    rowSpan: 8,
-  });
+  expect(onPlace).toHaveBeenCalledWith(
+    'trend',
+    {
+      col: 1,
+      row: 11,
+      colSpan: 24,
+      rowSpan: 8,
+    },
+    expect.anything(),
+  );
 };
 
 test('a press released away from the widget still frees the grid', () => {
@@ -1150,12 +1281,16 @@ test('a drag that leaves the widget before the threshold still arms', () => {
   pointer(document.body, 'pointermove', { clientX: COL_PITCH * 4, clientY: 0 });
   pointer(document.body, 'pointerup', { clientX: COL_PITCH * 4, clientY: 0 });
 
-  expect(onPlace).toHaveBeenCalledWith('kpi', {
-    col: 5,
-    row: 1,
-    colSpan: 6,
-    rowSpan: 4,
-  });
+  expect(onPlace).toHaveBeenCalledWith(
+    'kpi',
+    {
+      col: 5,
+      row: 1,
+      colSpan: 6,
+      rowSpan: 4,
+    },
+    expect.anything(),
+  );
 });
 
 const controls: [string, (nodeId: string) => ReactNode][] = [
@@ -1247,12 +1382,16 @@ test('a press inside a tall widget still drags it', () => {
   pointer(content, 'pointermove', { clientX: 10 + COL_PITCH * 4, clientY: 50 });
   pointer(content, 'pointerup', { clientX: 10 + COL_PITCH * 4, clientY: 50 });
 
-  expect(onPlace).toHaveBeenCalledWith('kpi', {
-    col: 5,
-    row: 1,
-    colSpan: 6,
-    rowSpan: 4,
-  });
+  expect(onPlace).toHaveBeenCalledWith(
+    'kpi',
+    {
+      col: 5,
+      row: 1,
+      colSpan: 6,
+      rowSpan: 4,
+    },
+    expect.anything(),
+  );
 });
 
 test('text in a widget is not selectable while a plan is open', () => {
@@ -1303,12 +1442,16 @@ test('a north-west drag on a widget away from the edge grows up and left', () =>
   drag(corners(onPlace.container, 'nw')[0], -COL_PITCH * 2, -ROW_PITCH * 1);
 
   // Bottom-right stays at col 15, row 8.
-  expect(onPlace).toHaveBeenCalledWith('mid', {
-    col: 8,
-    row: 4,
-    colSpan: 8,
-    rowSpan: 5,
-  });
+  expect(onPlace).toHaveBeenCalledWith(
+    'mid',
+    {
+      col: 8,
+      row: 4,
+      colSpan: 8,
+      rowSpan: 5,
+    },
+    expect.anything(),
+  );
 });
 
 test('all four corners sit at the widget corners, none singled out', () => {
@@ -1319,10 +1462,11 @@ test('all four corners sit at the widget corners, none singled out', () => {
   const edge = (corner: string, side: 'top' | 'bottom') =>
     getComputedStyle(corners(onPlace.container, corner)[0])[side];
 
-  expect(edge('nw', 'top')).toBe('0px');
-  expect(edge('ne', 'top')).toBe('0px');
-  expect(edge('sw', 'bottom')).toBe('0px');
-  expect(edge('se', 'bottom')).toBe('0px');
+  // On the widget's frame, which sits 2 units outside its box.
+  expect(edge('nw', 'top')).toBe('-8px');
+  expect(edge('ne', 'top')).toBe('-8px');
+  expect(edge('sw', 'bottom')).toBe('-8px');
+  expect(edge('se', 'bottom')).toBe('-8px');
 });
 
 test('a widget taller than its cells scrolls rather than spilling over', () => {
@@ -1526,12 +1670,16 @@ test('the preview follows a scroll made without moving the pointer', () => {
   pointer(handle, 'pointerup', { clientX: 0, clientY: ROW_PITCH });
 
   // And the drop matches what was previewed.
-  expect(onPlace).toHaveBeenCalledWith('kpi', {
-    col: 1,
-    row: 4,
-    colSpan: 6,
-    rowSpan: 4,
-  });
+  expect(onPlace).toHaveBeenCalledWith(
+    'kpi',
+    {
+      col: 1,
+      row: 4,
+      colSpan: 6,
+      rowSpan: 4,
+    },
+    expect.anything(),
+  );
 });
 
 test('a press held while scrolling is not turned into a drag', () => {
@@ -1605,11 +1753,16 @@ test('a widget is offered a chrome node beside its content', () => {
   // offers a node beside that box, as a sibling of the handles.
   const onPlace = renderSurface({ renderNode: () => <PortalProbe /> });
 
-  const probe = screen.getAllByRole('button', { name: 'probe' })[0];
+  // Hidden while editing: in a plan the top right belongs to the remove button.
+  const probe = screen.getAllByRole('button', {
+    name: 'probe',
+    hidden: true,
+  })[0];
   const chrome = probe.parentElement as HTMLElement;
   const wrapper = chrome.parentElement as HTMLElement;
 
   expect(chrome).toHaveClass('canvas-chrome');
+  expect(chrome).not.toBeVisible();
   // Beside the scrolling content, and inside the box the handles are pinned to.
   expect(wrapper).toHaveClass('canvas-interactive');
   expect(getComputedStyle(chrome).pointerEvents).toBe('none');
@@ -1692,32 +1845,16 @@ test('the preview resolves auto-placed siblings from their stored layouts', () =
   expect(rowOfNode('second')).toBe('1/span 1');
 });
 
-test("a nested widget's chrome steps down with its handles", () => {
-  // The grip moves clear of the grip of the container around it, and the
-  // menu beside it has to move with it. Leaving the menu at the top splits
-  // what should read as one row -- visible as a nested widget whose dots sit
-  // well below its own menu.
-  const flat = renderSurface();
-  const flatChrome = flat.container.querySelector(
-    '.canvas-chrome',
-  ) as HTMLElement;
-  expect(
-    getComputedStyle(
-      flat.container.querySelector(
-        '[data-test="canvas-drag-handle"]',
-      ) as HTMLElement,
-    ).top,
-  ).toBe('0px');
-  expect(flatChrome.className).toContain('canvas-chrome');
-
+test("a nested widget's chrome stays level with its handles", () => {
+  // Nested handles clear their container's by moving left, not down, so the
+  // grip and the remove button stay centred on the title row and the
+  // widget's own menu keeps the top of that same row.
   const nested = renderSurface(underContainerHandles);
-  const grips = nested.container.querySelectorAll(
+  const grip = nested.container.querySelector(
     '[data-test="canvas-drag-handle"]',
-  );
-  const gripTopNested = getComputedStyle(grips[0] as HTMLElement).top;
+  ) as HTMLElement;
 
-  // Whatever the step is, the chrome takes the same one.
-  expect(gripTopNested).toBe('36px');
+  expect(getComputedStyle(grip).top).toBe('4px');
   const rules = Array.from(document.styleSheets)
     .flatMap(sheet => {
       try {
@@ -1729,7 +1866,7 @@ test("a nested widget's chrome steps down with its handles", () => {
     .map(rule => rule.cssText)
     .filter(text => text.includes('canvas-widget-controls'));
 
-  expect(rules.join('\n')).toContain('top: 36px');
+  expect(rules.join('\n')).toContain('top: 0px');
 });
 
 test('every widget shows its edges while a drag is running', () => {
@@ -1737,24 +1874,30 @@ test('every widget shows its edges while a drag is running', () => {
   // widget only once the pointer is near it tells you where it is just as
   // you arrive.
   const onPlace = renderSurface();
-  const edges = (nodeId: string) =>
-    getComputedStyle(
-      onPlace.container.querySelector(
-        `[data-node-id="${nodeId}"] .canvas-interactive`,
-      ) as HTMLElement,
-    ).boxShadow;
+  const frame = (nodeId: string) =>
+    onPlace.container.querySelector(
+      `[data-node-id="${nodeId}"] .canvas-interactive`,
+    ) as HTMLElement;
+  const hidden = (nodeId: string) =>
+    expect(frame(nodeId)).toHaveStyleRule('border', /transparent/, {
+      target: '::before',
+    });
+  const shown = (nodeId: string) =>
+    expect(frame(nodeId)).not.toHaveStyleRule('border', /transparent/, {
+      target: '::before',
+    });
 
-  expect(edges('trend')).toBe('');
+  hidden('trend');
 
   const handle = handles('Move widget')[0];
   pointer(handle, 'pointerdown', { button: 0, clientX: 0, clientY: 0 });
 
   // Including the widgets the pointer is nowhere near.
-  expect(edges('trend')).not.toBe('');
+  shown('trend');
 
   pointer(handle, 'pointerup', { clientX: 0, clientY: 0 });
 
-  expect(edges('trend')).toBe('');
+  hidden('trend');
 });
 
 test('a press that turns out to be a click shows nobody any edges', () => {
@@ -1763,26 +1906,32 @@ test('a press that turns out to be a click shows nobody any edges', () => {
   // click until it travels. Calling it a drag at the press flashed every
   // widget's edges, and opened every container's clipping, on a plain click.
   const onPlace = renderSurface();
-  const edges = (nodeId: string) =>
-    getComputedStyle(
-      onPlace.container.querySelector(
-        `[data-node-id="${nodeId}"] .canvas-interactive`,
-      ) as HTMLElement,
-    ).boxShadow;
+  const frame = (nodeId: string) =>
+    onPlace.container.querySelector(
+      `[data-node-id="${nodeId}"] .canvas-interactive`,
+    ) as HTMLElement;
+  const hidden = (nodeId: string) =>
+    expect(frame(nodeId)).toHaveStyleRule('border', /transparent/, {
+      target: '::before',
+    });
+  const shown = (nodeId: string) =>
+    expect(frame(nodeId)).not.toHaveStyleRule('border', /transparent/, {
+      target: '::before',
+    });
   const body = widgetBody(onPlace.container, 'kpi');
 
   pointer(body, 'pointerdown', { button: 0, clientX: 0, clientY: 0 });
 
-  expect(edges('trend')).toBe('');
+  hidden('trend');
 
   // Past the threshold it is a drag after all, and now everyone shows them.
   pointer(body, 'pointermove', { clientX: COL_PITCH * 4, clientY: 0 });
 
-  expect(edges('trend')).not.toBe('');
+  shown('trend');
 
   pointer(body, 'pointerup', { clientX: COL_PITCH * 4, clientY: 0 });
 
-  expect(edges('trend')).toBe('');
+  hidden('trend');
 });
 
 test('a resize that grows over a neighbour is not an offer to trade places', () => {
@@ -1805,12 +1954,16 @@ test('a resize that grows over a neighbour is not an offer to trade places', () 
   pointer(corner, 'pointerup', { clientX: 0, clientY: ROW_PITCH * 8 });
 
   expect(onSwap).not.toHaveBeenCalled();
-  expect(onPlace).toHaveBeenCalledWith('kpi', {
-    col: 1,
-    row: 1,
-    colSpan: 6,
-    rowSpan: 12,
-  });
+  expect(onPlace).toHaveBeenCalledWith(
+    'kpi',
+    {
+      col: 1,
+      row: 1,
+      colSpan: 6,
+      rowSpan: 12,
+    },
+    expect.anything(),
+  );
 });
 
 /**
@@ -1927,20 +2080,28 @@ test('arrow keys move the selected widget, Shift resizes it', () => {
   expect(pressed(container, 'kpi')).toBe('true');
 
   fireEvent.keyDown(body, { key: 'ArrowRight' });
-  expect(onPlace).toHaveBeenCalledWith('kpi', {
-    col: 2,
-    row: 1,
-    colSpan: 6,
-    rowSpan: 4,
-  });
+  expect(onPlace).toHaveBeenCalledWith(
+    'kpi',
+    {
+      col: 2,
+      row: 1,
+      colSpan: 6,
+      rowSpan: 4,
+    },
+    'keyboard',
+  );
 
   fireEvent.keyDown(body, { key: 'ArrowDown', shiftKey: true });
-  expect(onPlace).toHaveBeenLastCalledWith('kpi', {
-    col: 1,
-    row: 1,
-    colSpan: 6,
-    rowSpan: 5,
-  });
+  expect(onPlace).toHaveBeenLastCalledWith(
+    'kpi',
+    {
+      col: 1,
+      row: 1,
+      colSpan: 6,
+      rowSpan: 5,
+    },
+    'keyboard',
+  );
 
   fireEvent.keyDown(body, { key: 'Escape' });
   expect(pressed(container, 'kpi')).toBe('false');
@@ -2112,33 +2273,33 @@ test('a move still carries the widget rather than re-placing it', () => {
  * The corner case the rule exists for: the one child whose top-right would
  * land on its container's own handles.
  */
-const UNDER_THE_GRIP = { row: 1, col: 1 };
+const UNDER_THE_HANDLES = { row: 1, col: 19, colSpan: 6 };
+const COLUMNS = 24;
 
-test('the child under a bare container’s grip steps clear of it', () => {
+test('the child under a bare container’s handles steps clear of them', () => {
   // A container with nothing of its own above its grid starts where this
-  // child starts, so the two grips would sit on the same spot.
-  expect(stepsAside(1, UNDER_THE_GRIP)).toBe(true);
+  // child starts and ends where it ends, so the two clusters would sit on
+  // the same spot.
+  expect(stepsAside(1, UNDER_THE_HANDLES, COLUMNS)).toBe(true);
 });
 
-test('a child of a titled container keeps its handles at the top', () => {
-  // The title holds that strip, so the container's grip is already clear of
-  // the grid and stepping the child down only strands its own grip in the
-  // middle of the widget.
-  expect(stepsAside(1, UNDER_THE_GRIP, true)).toBe(false);
+test('a child of a titled container keeps its handles in its corner', () => {
+  // The title holds that strip, so the container's handles are already clear
+  // of the grid and stepping the child only strands its own.
+  expect(stepsAside(1, UNDER_THE_HANDLES, COLUMNS, true)).toBe(false);
 });
 
-test('only the child in the top left steps aside', () => {
-  // Further along the row, or below the first row, there is nothing above to
-  // collide with. The right-hand controls are not a container's, so a child
-  // at the far edge has nothing to clear either.
-  expect(stepsAside(1, { row: 1, col: 2 })).toBe(false);
-  expect(stepsAside(1, { row: 1, col: 19 })).toBe(false);
-  expect(stepsAside(1, { row: 2, col: 1 })).toBe(false);
+test('only the child in the top right steps aside', () => {
+  // Short of the last column, or below the first row, there is nothing above
+  // to collide with.
+  expect(stepsAside(1, { row: 1, col: 1, colSpan: 6 }, COLUMNS)).toBe(false);
+  expect(stepsAside(1, { row: 1, col: 13, colSpan: 6 }, COLUMNS)).toBe(false);
+  expect(stepsAside(1, { row: 2, col: 19, colSpan: 6 }, COLUMNS)).toBe(false);
 });
 
 test('a widget on the root grid never steps aside', () => {
-  // Nothing contains it, so there is no grip above it to clear.
-  expect(stepsAside(0, { row: 1, col: 1 })).toBe(false);
+  // Nothing contains it, so there are no handles above it to clear.
+  expect(stepsAside(0, UNDER_THE_HANDLES, COLUMNS)).toBe(false);
 });
 
 test('a widget can be taken off the canvas', () => {

@@ -24,10 +24,12 @@
 
 import { ComponentType, useSyncExternalStore } from 'react';
 import type { canvas as canvasApi } from '@apache-superset/core';
+import { logging } from '@apache-superset/core/utils';
 import { Disposable } from '../models';
 import { createValueEventEmitter } from '../utils';
+import type { CanvasRendererProps } from './types';
 
-type WidgetRenderer = ComponentType<canvasApi.CanvasWidgetProps>;
+type WidgetRenderer = ComponentType<CanvasRendererProps>;
 
 const renderers = new Map<string, WidgetRenderer>();
 const listeners = new Set<() => void>();
@@ -38,10 +40,20 @@ const notify = () => {
   listeners.forEach(listener => listener());
 };
 
-const registerWidgetRenderer: typeof canvasApi.registerWidgetRenderer = (
-  widgetType,
-  component,
-) => {
+/**
+ * Registers a renderer. Typed with the host's full props so the built-in
+ * renderers can register here too; an extension's renderer, typed with the
+ * core subset, is assignable to it.
+ */
+export const registerWidgetRenderer = (
+  widgetType: string,
+  component: WidgetRenderer,
+): Disposable => {
+  if (renderers.has(widgetType)) {
+    logging.warn(
+      `Widget renderer "${widgetType}" is already registered. Overwriting the existing renderer.`,
+    );
+  }
   renderers.set(widgetType, component);
   notify();
   return new Disposable(() => {
@@ -52,8 +64,9 @@ const registerWidgetRenderer: typeof canvasApi.registerWidgetRenderer = (
   });
 };
 
-const getWidgetRenderer: typeof canvasApi.getWidgetRenderer = widgetType =>
-  renderers.get(widgetType);
+export const getWidgetRenderer = (
+  widgetType: string,
+): WidgetRenderer | undefined => renderers.get(widgetType);
 
 /** Re-renders the caller when widget renderers are registered or removed. */
 export const useWidgetRenderers = (): typeof getWidgetRenderer => {
@@ -71,22 +84,30 @@ const activeCanvas = createValueEventEmitter<
   canvasApi.ActiveCanvas | undefined
 >(undefined);
 
+// Undefined while the draft is pending, so this also tells pending apart.
+const draftRevision = (draft: canvasApi.ActiveCanvasDraft | undefined) =>
+  draft?.pending === false ? draft.revision : undefined;
+
+const sameActiveCanvas = (
+  a: canvasApi.ActiveCanvas | undefined,
+  b: canvasApi.ActiveCanvas | undefined,
+): boolean =>
+  a?.id === b?.id &&
+  a?.title === b?.title &&
+  a?.revision === b?.revision &&
+  a?.draft?.token === b?.draft?.token &&
+  draftRevision(a?.draft) === draftRevision(b?.draft) &&
+  a?.previewedVersion?.uuid === b?.previewedVersion?.uuid &&
+  a?.previewedVersion?.number === b?.previewedVersion?.number;
+
 /** Called by the canvas page as the user opens, updates or leaves a canvas. */
 export const setActiveCanvas = (value: canvasApi.ActiveCanvas | undefined) => {
-  const current = activeCanvas.getCurrent();
-  if (
-    current?.id === value?.id &&
-    current?.title === value?.title &&
-    current?.revision === value?.revision
-  ) {
-    return;
-  }
+  if (sameActiveCanvas(activeCanvas.getCurrent(), value)) return;
   activeCanvas.fire(value);
 };
 
 export const canvas: typeof canvasApi = {
   registerWidgetRenderer,
-  getWidgetRenderer,
   getActiveCanvas: activeCanvas.getCurrent,
   onDidChangeActiveCanvas: activeCanvas.subscribe,
 };

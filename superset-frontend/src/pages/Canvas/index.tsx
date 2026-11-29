@@ -26,7 +26,7 @@ import {
 import { useParams } from 'react-router-dom';
 import { t } from '@apache-superset/core/translation';
 import { css, styled } from '@apache-superset/core/theme';
-import type { canvas as canvasApi } from '@apache-superset/core';
+import type { ScopeKind } from 'src/core/canvas/types';
 import { FeatureFlag, isFeatureEnabled } from '@superset-ui/core';
 import {
   Button,
@@ -50,6 +50,12 @@ import { useCanvasDefinition } from 'src/features/canvas/useCanvasDefinition';
 import { useDraftToken } from 'src/features/canvas/useDraftToken';
 import { registerBuiltinRenderers } from 'src/features/canvas/builtinRenderers';
 import { useCanvasId } from 'src/features/canvas/useCanvasId';
+import { useCanvasLogger } from 'src/features/canvas/useCanvasLogger';
+import {
+  Logger,
+  LOG_ACTIONS_CANVAS_CHAT_PANEL,
+  LOG_ACTIONS_CANVAS_MOUNT,
+} from 'src/logger/LogUtils';
 import { useCanvasRefresh } from 'src/features/canvas/useCanvasRefresh';
 import CanvasBody from 'src/features/canvas/CanvasBody';
 import CanvasVersionHistory from 'src/features/canvas/versionHistory/CanvasVersionHistory';
@@ -89,17 +95,8 @@ const TitleRow = styled.div`
   ${({ theme }) => css`
     display: flex;
     align-items: center;
+    justify-content: space-between;
     gap: ${theme.sizeUnit * 2}px;
-  `}
-`;
-
-const HeaderActions = styled.div`
-  ${({ theme }) => css`
-    display: flex;
-    align-items: center;
-    gap: ${theme.sizeUnit * 2}px;
-    margin-left: auto;
-    flex-shrink: 0;
   `}
 `;
 
@@ -107,9 +104,9 @@ const Title = styled.h1`
   ${({ theme }) => css`
     margin: 0;
     color: ${theme.colorTextHeading};
-    font-size: ${theme.fontSizeHeading3}px;
+    font-size: ${theme.fontSizeHeading4}px;
     font-weight: ${theme.fontWeightStrong};
-    line-height: ${theme.lineHeightHeading3};
+    line-height: ${theme.lineHeightHeading4};
   `}
 `;
 
@@ -124,15 +121,20 @@ const Description = styled.p`
  * Opens the registered chat as a side panel once, when a canvas is shown and a
  * chat is available. Canvas is AI-first: changes come from the chat.
  */
-function useOpenChatPanel() {
+function useOpenChatPanel(canvasId: number) {
   const { chat: registeredChat } = useChat();
   const opened = useRef(false);
+  const log = useCanvasLogger(canvasId);
   useEffect(() => {
     if (!registeredChat || opened.current) return;
     opened.current = true;
     chat.setDisplayMode('panel');
     chat.open();
-  }, [registeredChat]);
+    // Panel open/close is the host's, so it is the one part of the assistant
+    // story this repo can observe. What is said in it belongs to the
+    // extension.
+    log(LOG_ACTIONS_CANVAS_CHAT_PANEL, { open: true, trigger: 'auto' });
+  }, [log, registeredChat]);
 }
 
 const notFound = (
@@ -142,67 +144,15 @@ const notFound = (
   />
 );
 
-const SCOPE_QUERY_PARAM = 'scope';
-
-function readScopeValuesFromUrl(): ScopeValues {
-  const base = emptyScopeValues();
-  try {
-    const raw = new URLSearchParams(window.location.search).get(
-      SCOPE_QUERY_PARAM,
-    );
-    if (!raw) return base;
-    const parsed = JSON.parse(raw) as Partial<ScopeValues>;
-    return {
-      filter:
-        parsed.filter && typeof parsed.filter === 'object' ? parsed.filter : {},
-      crossFilter:
-        parsed.crossFilter && typeof parsed.crossFilter === 'object'
-          ? parsed.crossFilter
-          : {},
-      customization:
-        parsed.customization && typeof parsed.customization === 'object'
-          ? parsed.customization
-          : {},
-    };
-  } catch {
-    return base;
-  }
-}
-
-function writeScopeValuesToUrl(values: ScopeValues): void {
-  try {
-    const url = new URL(window.location.href);
-    const hasValues =
-      Object.keys(values.filter).length > 0 ||
-      Object.keys(values.crossFilter).length > 0 ||
-      Object.keys(values.customization).length > 0;
-    if (hasValues) {
-      url.searchParams.set(SCOPE_QUERY_PARAM, JSON.stringify(values));
-    } else {
-      url.searchParams.delete(SCOPE_QUERY_PARAM);
-    }
-    window.history.replaceState(null, '', url.toString());
-  } catch {
-    // Ignore history errors in restricted environments (e.g., jsdom opaque origins).
-  }
-}
-
 // Interaction values have the same lifetime as the body that publishes them.
 // A version preview remounts both, so its first query cannot inherit a hidden
 // selection from the previously displayed version. Drafts keep this key.
 function CanvasBodyWithValues(
   props: Omit<ComponentProps<typeof CanvasBody>, 'values' | 'onValueChange'>,
 ) {
-  const [values, setValues] = useState<ScopeValues>(() =>
-    props.versionUuid ? emptyScopeValues() : readScopeValuesFromUrl(),
-  );
-  useEffect(() => {
-    if (!props.versionUuid) {
-      writeScopeValuesToUrl(values);
-    }
-  }, [values, props.versionUuid]);
+  const [values, setValues] = useState<ScopeValues>(emptyScopeValues);
   const onValueChange = useCallback(
-    (kind: canvasApi.ScopeKind, nodeId: string, value: unknown) => {
+    (kind: ScopeKind, nodeId: string, value: unknown) => {
       setValues(previous => {
         const next = { ...previous[kind] };
         if (value === undefined) delete next[nodeId];
@@ -226,6 +176,7 @@ function CanvasContent({ id }: { id: number }) {
   const history = useCanvasVersionHistory(
     metadata.result?.uuid,
     !draft.token && isFeatureEnabled(FeatureFlag.VersionHistory),
+    id,
   );
   const [historyOpen, setHistoryOpen] = useState(false);
   // The header's right-hand side, handed to the body so its toolbar lands on
@@ -236,6 +187,7 @@ function CanvasContent({ id }: { id: number }) {
   const refreshKeys = useCanvasRefresh(
     state.status === 'complete' ? state.result.definition : undefined,
   );
+
   const onPublish = useCallback(
     (kind: string, nodeId: string, value: unknown) => {
       setEvents(previous => {
@@ -248,13 +200,9 @@ function CanvasContent({ id }: { id: number }) {
     [],
   );
 
-  useOpenChatPanel();
+  useOpenChatPanel(id);
 
-  const [cssOverride, setCssOverride] = useState<string | undefined>(undefined);
-  useEffect(() => {
-    setCssOverride(undefined);
-  }, [id]);
-  const customCss = cssOverride ?? metadata.result?.css ?? '';
+  const customCss = metadata.result?.css;
   useEffect(
     () => (customCss ? injectCustomCss(customCss) : undefined),
     [customCss],
@@ -263,12 +211,56 @@ function CanvasContent({ id }: { id: number }) {
   const title = metadata.result?.title;
   const revision =
     state.status === 'complete' ? state.result.revision : undefined;
+  const previewed = history.preview?._version;
+  const active =
+    title !== undefined &&
+    revision !== undefined &&
+    state.status === 'complete' &&
+    state.canvasId === id &&
+    (state.result.canvasId ?? id) === id &&
+    metadata.result?.id === id
+      ? {
+          title,
+          revision,
+          draftLoaded:
+            Boolean(draft.token) &&
+            state.draftToken === draft.token &&
+            state.refreshFailed !== 'gone',
+          draftRefreshFailed: state.refreshFailed === 'failed',
+          previewedVersion: previewed && {
+            uuid: previewed.version_uuid,
+            number: previewed.version_number,
+          },
+        }
+      : undefined;
+  const hasActive = active !== undefined;
   useEffect(() => {
-    if (title !== undefined && revision !== undefined) {
-      setActiveCanvas({ id, title, revision });
-    }
-  }, [id, title, revision]);
+    if (!hasActive) setActiveCanvas(undefined);
+  }, [hasActive]);
   useEffect(() => () => setActiveCanvas(undefined), [id]);
+
+  // Raised once the canvas is actually on screen -- both the metadata and the
+  // definition have arrived -- rather than when the component first renders,
+  // so `mount_duration` measures what the user waited for.
+  const log = useCanvasLogger(id, { isDraft: Boolean(draft.token) });
+  const mounted = useRef(false);
+  const nodeCount =
+    state.status === 'complete'
+      ? Object.keys(state.result.definition.nodes).length
+      : undefined;
+  useEffect(() => {
+    if (mounted.current || nodeCount === undefined || revision === undefined) {
+      return;
+    }
+    mounted.current = true;
+    log(LOG_ACTIONS_CANVAS_MOUNT, {
+      revision,
+      widget_count: nodeCount,
+      is_empty: nodeCount === 0,
+      is_version_preview: Boolean(history.preview),
+      mount_duration: Logger.getTimestamp(),
+    });
+  }, [log, nodeCount, revision, history.preview]);
 
   if (draft.token && state.status === 'error') {
     return (
@@ -321,25 +313,23 @@ function CanvasContent({ id }: { id: number }) {
                 )}
                 {title}
               </Title>
+              {history.versions && (
+                <Button
+                  buttonStyle="tertiary"
+                  buttonSize="small"
+                  icon={<Icons.HistoryOutlined />}
+                  onClick={() => setHistoryOpen(open => !open)}
+                  data-test="canvas-version-history-button"
+                >
+                  {t('Version history')}
+                </Button>
+              )}
             </TitleRow>
             {metadata.result?.description && (
               <Description>{metadata.result.description}</Description>
             )}
           </Heading>
-          <HeaderActions>
-            <div ref={setToolbarSlot} />
-            {history.versions && (
-              <Button
-                buttonStyle="tertiary"
-                buttonSize="small"
-                icon={<Icons.HistoryOutlined />}
-                onClick={() => setHistoryOpen(open => !open)}
-                data-test="canvas-version-history-button"
-              >
-                {t('Version history')}
-              </Button>
-            )}
-          </HeaderActions>
+          <div ref={setToolbarSlot} />
         </Header>
         {preview && (
           <VersionPreviewBanner
@@ -357,13 +347,17 @@ function CanvasContent({ id }: { id: number }) {
           onPublish={onPublish}
           refreshKeys={refreshKeys}
           draftToken={draft.token}
+          draftGone={
+            Boolean(draft.token) &&
+            state.draftToken === draft.token &&
+            state.refreshFailed === 'gone'
+          }
           onDraftOpened={draft.open}
           onDraftClosed={draft.clear}
           isEmpty={isEmpty}
           toolbarSlot={toolbarSlot}
-          canvasCss={customCss}
-          onCssSaved={setCssOverride}
           versionUuid={preview?._version.version_uuid}
+          active={active}
         />
         <CanvasVersionHistory
           open={historyOpen}
@@ -380,5 +374,9 @@ export default function CanvasPage() {
   const canvasId = useCanvasId(idOrSlug);
   if (canvasId.status === 'error') return notFound;
   if (canvasId.status === 'loading') return <Loading />;
-  return <CanvasContent id={canvasId.id} />;
+  // Keyed: another canvas is another thing. Without this the SPA reuses the
+  // instance, so per-canvas state and refs -- filter values, the chosen
+  // version, whether the mount event has fired -- survive the move and the
+  // first render of the new canvas sees the old one's definition.
+  return <CanvasContent key={canvasId.id} id={canvasId.id} />;
 }

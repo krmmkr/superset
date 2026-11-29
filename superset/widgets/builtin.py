@@ -28,7 +28,7 @@ import logging
 from copy import deepcopy
 from typing import Any, ClassVar
 
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from superset_core.widgets import (
     EnricherFn,
     Widget,
@@ -39,27 +39,24 @@ from superset_core.widgets import (
 
 from superset.daos.dataset import DatasetDAO
 from superset.exceptions import SupersetSecurityException
+from superset.utils.core import FilterOperator
 from superset.widgets.controls import (
     AgGridTableControls,
-    BalloonsControls,
-    CalloutControls,
+    BindingFilter,
     EchartsControls,
     FilterBarControls,
-    FilterDateRangeControls,
     FilterSelectControls,
     GroupControls,
-    HeaderControls,
     MarkdownControls,
     MetricTileControls,
-    ParameterControls,
-    PivotTableControls,
     TabControls,
     TabsControls,
 )
 
-# A widget that queries data takes runtime filters; charts also cross-filter.
+# A widget that queries data takes runtime filters. No built-in renderer emits
+# a cross-filter yet, so none declares ``emits_filters``: agents read it as a
+# promise.
 QUERYING = WidgetBehavior(filterable=True)
-CHART = WidgetBehavior(filterable=True, emits_filters=True)
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +81,67 @@ def _metric_key(metric: Any) -> str:
     return str(metric)
 
 
+_binding_filter = TypeAdapter(BindingFilter)
+
+
+def _binding_filter_from_adhoc(stored: Any) -> dict[str, Any] | None:
+    """A ``dataBinding`` filter as version 1 stored it, in the current shape;
+    ``None`` when it has no equivalent.
+
+    Version 1 took any dict and applied only Explore's adhoc shape: a
+    ``SIMPLE`` filter became a query-object filter, a ``SQL`` one a WHERE or
+    HAVING clause, and anything else was skipped. Here each becomes the
+    filter it was applied as, and a filter never applied is left out, so the
+    rows a widget shows don't change with the upgrade.
+    """
+    if not isinstance(stored, dict):
+        return None
+    if stored.get("expressionType") == "SQL":
+        candidate: dict[str, Any] = {
+            "sql": stored.get("sqlExpression"),
+            "clause": stored.get("clause") or "WHERE",
+        }
+    elif stored.get("expressionType") == "SIMPLE":
+        if stored.get("clause") == "HAVING":
+            return None
+        operator = stored.get("operator")
+        if operator is None and stored.get("operatorId") in FilterOperator.__members__:
+            operator = FilterOperator[stored["operatorId"]].value
+        candidate = {
+            "column": stored.get("subject"),
+            "op": "=" if operator == FilterOperator.EQUALS else operator,
+        }
+        if stored.get("comparator") is not None:
+            candidate["value"] = stored["comparator"]
+    else:
+        candidate = stored
+    try:
+        return _binding_filter.validate_python(candidate).model_dump(
+            exclude_defaults=True
+        )
+    except ValidationError:
+        return None
+
+
+def _upgrade_binding_filters(props: dict[str, Any]) -> dict[str, Any]:
+    """Props migrator from schema version 1: typed ``dataBinding.filters``."""
+    binding = props.get("dataBinding")
+    if not isinstance(binding, dict) or "filters" not in binding:
+        return props
+    filters = binding.get("filters")
+    upgraded = [
+        converted
+        for stored in (filters if isinstance(filters, list) else [])
+        if (converted := _binding_filter_from_adhoc(stored)) is not None
+    ]
+    return {**props, "dataBinding": {**binding, "filters": upgraded}}
+
+
+# ``dataBinding.filters`` took any dict at version 1.
+BINDING_SCHEMA_VERSION = 2
+BINDING_MIGRATORS = {1: _upgrade_binding_filters}
+
+
 @widget(
     widget_type="markdown",
     name="Markdown",
@@ -104,21 +162,17 @@ class Echarts(Widget):
     """
     A raw-ECharts-option chart, plus an optional structured layer: when
     ``chartType`` is set, ``customize.series`` offers one entry per
-    ``dataBinding`` metric (the SIP's ``x-dynamic`` pattern, as ``Balloons``
-    uses for its per-series styling) so a series can be colored, hidden, or
-    relabeled without hand-editing ``echartsOptions``.
+    ``dataBinding`` metric (the SIP's ``x-dynamic`` pattern) so a series can
+    be colored, hidden, or relabeled without hand-editing ``echartsOptions``.
     """
 
     controls_class = EchartsControls
-    behavior = CHART
+    behavior = QUERYING
+    schema_version = BINDING_SCHEMA_VERSION
+    migrators = BINDING_MIGRATORS
     ui = WidgetUi(default_size=(12, 8))
 
-    # Default color per series index, matching the frontend's structured
-    # series builder so a series' color is stable before the author touches
-    # customize (same convention as Balloons.PALETTE).
-    PALETTE = ["#e74c3c", "#3498db", "#2ecc71", "#f1c40f", "#9b59b6", "#1abc9c"]
-
-    # Upper bound on distinct series inlined into the schema (see Balloons.MAX_SERIES).
+    # Upper bound on distinct series inlined into the schema.
     MAX_SERIES = 100
 
     @staticmethod
@@ -129,10 +183,8 @@ class Echarts(Widget):
         series: list[str],
         upstream: dict[str, Any],
     ) -> None:
-        # Unlike Balloons (where dimension *values* are only known once the
-        # frontend reports them, so an extra runtime guard is needed beyond
-        # the x-dependsOn gate), a structured series' identity comes entirely
-        # from `dataBinding.metrics` — a field already on `parsed` once the
+        # A structured series' identity comes entirely from
+        # `dataBinding.metrics`, a field already on `parsed` once the
         # `dataBinding`/`chartType` gate above has passed.
         style_def = schema.get("$defs", {}).get("SeriesOverride")
         if style_def is None:
@@ -155,11 +207,8 @@ class Echarts(Widget):
         all_keys = combined_keys[: Echarts.MAX_SERIES]
         node.pop("additionalProperties", None)
         properties: dict[str, Any] = {}
-        for index, key in enumerate(all_keys):
+        for key in all_keys:
             style = deepcopy(style_def)
-            style["properties"]["color"]["default"] = Echarts.PALETTE[
-                index % len(Echarts.PALETTE)
-            ]
             style["title"] = key
             properties[key] = style
         node["properties"] = properties
@@ -177,6 +226,8 @@ class Echarts(Widget):
 class MetricTile(Widget):
     controls_class = MetricTileControls
     behavior = QUERYING
+    schema_version = BINDING_SCHEMA_VERSION
+    migrators = BINDING_MIGRATORS
     ui = WidgetUi(default_size=(6, 4))
 
 
@@ -187,82 +238,10 @@ class MetricTile(Widget):
 )
 class AgGridTable(Widget):
     controls_class = AgGridTableControls
-    behavior = CHART
-    ui = WidgetUi(default_size=(12, 8))
-
-
-@widget(
-    widget_type="balloons",
-    name="Balloons",
-    description=(
-        "Rising colored balloons, one per query row — colored and sized by the "
-        "query (Chart Framework v2 POC)."
-    ),
-)
-class Balloons(Widget):
-    """
-    Explicit/typed chart: renders one balloon per query row, colored and sized
-    per series. The per-series ``customize`` section is populated dynamically
-    once a grouping dimension is chosen and the frontend reports the distinct
-    series values (the SIP's ``x-dynamic`` pattern).
-    """
-
-    controls_class = BalloonsControls
     behavior = QUERYING
+    schema_version = BINDING_SCHEMA_VERSION
+    migrators = BINDING_MIGRATORS
     ui = WidgetUi(default_size=(12, 8))
-
-    # Default color per series index. Must match the frontend widget's palette
-    # so a series' color is stable before the author touches the customize
-    # control.
-    PALETTE = ["#e74c3c", "#3498db", "#2ecc71", "#f1c40f", "#9b59b6", "#1abc9c"]
-
-    # Upper bound on distinct series inlined into the schema, so a caller can't
-    # force unbounded schema construction / serialization by submitting a huge
-    # (or duplicate-heavy) series list.
-    MAX_SERIES = 100
-
-    @staticmethod
-    def _populate_series(
-        schema: dict[str, Any],
-        node: dict[str, Any],
-        parsed: BaseModel | None,
-        series: list[str],
-        upstream: dict[str, Any],
-    ) -> None:
-        # `node` is Customization.series's own fragment; `SeriesStyle` is a
-        # sibling $defs entry, only reachable via the full `schema`.
-        style_def = schema.get("$defs", {}).get("SeriesStyle")
-        if style_def is None:
-            return
-        # The x-dependsOn: ["dataBinding"] gate (run by run_enrichers before
-        # this is ever called) only confirms a dataBinding was parsed at all
-        # -- it can't express "dimensions is non-empty" (a nested attribute)
-        # or "series is non-empty" (a runtime parameter, not a field on
-        # parsed), so both stay checked here.
-        dimensions = None
-        if parsed is not None:
-            data_binding = getattr(parsed, "data_binding", None)
-            dimensions = getattr(data_binding, "dimensions", None)
-        if not dimensions or not series:
-            return
-        # Dedupe (preserving order) and cap before doing per-series work, so an
-        # oversized/duplicate list can't blow up CPU, memory, or response size.
-        unique_series = list(dict.fromkeys(series))[: Balloons.MAX_SERIES]
-        # Replace the open-ended map with one inlined, pre-colored style per series.
-        node.pop("additionalProperties", None)
-        properties: dict[str, Any] = {}
-        for index, value in enumerate(unique_series):
-            style = deepcopy(style_def)
-            style["properties"]["color"]["default"] = Balloons.PALETTE[
-                index % len(Balloons.PALETTE)
-            ]
-            # Title each group with the series value so the control panel labels
-            # it by series rather than by the shared model name ("SeriesStyle").
-            style["title"] = value
-            properties[value] = style
-        node["properties"] = properties
-
-    enrichers: ClassVar[dict[str, EnricherFn]] = {"customize/series": _populate_series}
 
 
 @widget(
@@ -281,21 +260,55 @@ class FilterSelect(Widget):
     """
 
     controls_class = FilterSelectControls
-    # Filterable too, so filters whose scope reaches it narrow its options.
-    behavior = WidgetBehavior(filter=True, filterable=True)
-    # Labeled with its column.
-    ui = WidgetUi(default_size=(6, 2), show_title=False)
+    mcp_static_fields = {
+        "datasetId": (
+            "Select an accessible ID with list_datasets; "
+            "choices are not enumerated here."
+        ),
+        "column": (
+            "Discover filterable columns with get_dataset_info; "
+            "choices are not enumerated here."
+        ),
+    }
+    # Not filterable: its options are the column's distinct values, which other
+    # filters don't narrow.
+    behavior = WidgetBehavior(filter=True)
+    # Titled by its name, in the same row as every other widget's.
+    ui = WidgetUi(default_size=(6, 2))
+
+    # The most datasets the dataset picker lists, by name.
+    MAX_DATASET_CHOICES: ClassVar[int] = 500
 
     @staticmethod
     def _populate_datasets(
         _schema: dict[str, Any],
         node: dict[str, Any],
-        _parsed: BaseModel | None,
+        parsed: BaseModel | None,
         _series: list[str],
         _upstream: dict[str, Any],
     ) -> None:
-        """Populate the dataset picker with datasets the caller can view."""
-        datasets = DatasetDAO.find_all()
+        """
+        Populate the dataset picker with datasets the caller can view, up to
+        ``MAX_DATASET_CHOICES`` plus the one already chosen.
+
+        Left blank for the base schema, asked for without control values, as
+        the column picker is: listing the catalog there is a large payload on
+        a request that did not ask for choices.
+        """
+        node["enum"] = []
+        node["x-enumNames"] = []
+        if parsed is None:
+            return
+        datasets, _ = DatasetDAO.list(
+            order_column="table_name",
+            order_direction="asc",
+            page_size=FilterSelect.MAX_DATASET_CHOICES,
+            with_count=False,
+        )
+        chosen = getattr(parsed, "dataset_id", None)
+        if chosen and chosen not in {dataset.id for dataset in datasets}:
+            if dataset := DatasetDAO.find_by_id(chosen):
+                datasets = [*datasets, dataset]
         node["enum"] = [dataset.id for dataset in datasets]
         node["x-enumNames"] = [dataset.name for dataset in datasets]
 
@@ -348,9 +361,7 @@ class FilterBar(Widget):
     behavior = WidgetBehavior(
         container=True,
         grid_columns=24,
-        accepted_children=frozenset(
-            {"filter.select", "filter.date_range", "parameter"}
-        ),
+        accepted_children=frozenset({"filter.select"}),
         # Filters in the bar drive the canvas, not just the bar.
         bounds_filter_scope=False,
         structural=True,
@@ -398,65 +409,3 @@ class Group(Widget):
     # to exactly its children's rows, the title pushes them down by its own
     # height, and the last row is drawn outside the group's box.
     ui = WidgetUi(default_size=(24, 6), chrome_rows=1)
-
-
-@widget(
-    widget_type="filter.date_range",
-    name="Date Range Filter",
-    description="A temporal range filter for a dataset date/timestamp column.",
-)
-class FilterDateRange(Widget):
-    """A leaf ``filter.*`` widget that emits a ``TEMPORAL_RANGE`` filter."""
-
-    controls_class = FilterDateRangeControls
-    behavior = WidgetBehavior(filter=True, filterable=False)
-    ui = WidgetUi(default_size=(6, 2), show_title=False)
-
-    enrichers: ClassVar[dict[str, EnricherFn]] = {
-        "datasetId": FilterSelect._populate_datasets,
-        "column": FilterSelect._populate_columns,
-    }
-
-
-@widget(
-    widget_type="callout",
-    name="Callout",
-    description="Highlighted insight, caveat, or status notice box.",
-)
-class Callout(Widget):
-    controls_class = CalloutControls
-    behavior = WidgetBehavior(filterable=True)
-    ui = WidgetUi(default_size=(12, 3), show_title=False)
-
-
-@widget(
-    widget_type="header",
-    name="Section Header",
-    description="Section title and optional subtitle to structure a canvas.",
-)
-class Header(Widget):
-    controls_class = HeaderControls
-    behavior = WidgetBehavior()
-    ui = WidgetUi(default_size=(24, 2), show_title=False)
-
-
-@widget(
-    widget_type="pivot-table",
-    name="Pivot Table",
-    description="Cross-tabulated summary table with row/column groupings and totals.",
-)
-class PivotTable(Widget):
-    controls_class = PivotTableControls
-    behavior = CHART
-    ui = WidgetUi(default_size=(12, 8))
-
-
-@widget(
-    widget_type="parameter",
-    name="Parameter",
-    description="Interactive Tableau-style parameter control driving targets, thresholds, and dynamic text.",
-)
-class Parameter(Widget):
-    controls_class = ParameterControls
-    behavior = WidgetBehavior(customization=True)
-    ui = WidgetUi(default_size=(6, 2), show_title=False)

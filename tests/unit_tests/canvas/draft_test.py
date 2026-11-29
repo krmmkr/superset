@@ -53,6 +53,12 @@ class Store:
         self.entries[key] = value
         return True
 
+    def add(self, key: str, value: Any, timeout: int | None = None) -> bool:
+        if key in self.entries:
+            return False
+        self.entries[key] = value
+        return True
+
     def delete(self, key: str) -> bool:
         return self.entries.pop(key, None) is not None
 
@@ -65,7 +71,7 @@ def store(mocker: MockerFixture, widget_types: FakeResolver) -> Store:
     mocker.patch(
         f"{DRAFT}.current_app", MagicMock(config={"CANVAS_DRAFT_TTL_SECONDS": 60})
     )
-    canvas = MagicMock(id=7, revision=3)
+    canvas = MagicMock(id=7, revision=3, is_managed_externally=False)
     dao = mocker.patch(f"{DRAFT}.CanvasDAO")
     dao.find_by_id_or_uuid.return_value = canvas
     dao.load.return_value = empty_definition()
@@ -104,6 +110,41 @@ def test_a_draft_starts_from_the_canvas_and_changes_only_itself(store: Store) ->
         }
     ]
     assert list(load_draft(draft.token).definition["nodes"]) == ["chart"]
+
+
+def test_draft_reuses_the_authorized_canvas_without_caching_the_model(
+    store: Store,
+) -> None:
+    from superset.commands.canvas import draft as drafts
+    from superset.mcp_service.canvas.tool.canvas_draft_common import draft_url
+    from superset.models.canvas import Canvas
+    from superset.utils import json
+
+    canvas = Canvas(id=7, slug="sales", revision=3)
+    dao: Any = drafts.CanvasDAO
+    dao.find_by_id_or_uuid.return_value = canvas
+    created = drafts.CreateCanvasDraftCommand(7).run()
+    serialized = json.loads(next(iter(store.entries.values())))
+    assert serialized["canvasId"] == canvas.id
+    assert "canvas" not in serialized
+
+    dao.reset_mock()
+    loaded = drafts.load_draft(created.token)
+    assert loaded.canvas is canvas
+    assert loaded.canvas_id == canvas.id
+    url = draft_url(loaded)
+    assert url is not None
+    assert url.endswith(f"/canvas/sales/#draft={created.token}")
+    dao.find_by_id_or_uuid.assert_called_once_with("7")
+    dao.find_by_id.assert_not_called()
+
+    dao.reset_mock()
+    deleted = drafts.DeleteCanvasDraftCommand(created.token).run()
+    assert deleted.canvas is canvas
+    assert deleted.token == created.token
+    assert store.entries == {}
+    dao.find_by_id_or_uuid.assert_called_once_with("7")
+    dao.find_by_id.assert_not_called()
 
 
 def test_a_write_must_be_based_on_the_draft_revision(store: Store) -> None:
@@ -547,7 +588,12 @@ def test_undo_steps_the_draft_back_a_request_at_a_time(
     # And back again: the canvas as it started.
     draft = drafts.RewindCanvasDraftCommand(draft.token, draft.revision).run()
     assert rows(draft.definition) == {"a": 1, "b": 3}
-    assert drafts.draft_payload(draft, resolved=False)["canUndo"] is False
+    payload = drafts.draft_payload(draft, resolved=False)
+    assert payload["canUndo"] is False
+    # And the draft reports itself empty, which is what the banner reads to
+    # decide there is nothing to save: undone to its start it holds nothing,
+    # whatever was done on the way.
+    assert (payload["empty"], payload["changes"]) == (True, [])
 
     # Forward twice returns to where the draft was.
     draft = drafts.RewindCanvasDraftCommand(
@@ -642,7 +688,7 @@ def test_a_draft_written_before_history_cannot_undo(store: Store) -> None:
     draft = CanvasDraft(
         token="tok",  # noqa: S106
         owner_id=1,
-        canvas_id=7,
+        canvas=MagicMock(id=7),
         base_revision=3,
         revision=2,
         definition=empty_definition(),
@@ -714,3 +760,275 @@ def test_a_step_is_listed_as_what_it_did_and_who_asked(
         {"kind": "moved", "nodeId": "tile", "by": "user"},
         {"kind": "new", "nodeId": "tile", "by": "user"},
     ]
+
+
+def test_moving_a_widget_whose_layout_leaves_its_spans_to_the_grid_is_a_move(
+    store: Store, mocker: MockerFixture
+) -> None:
+    from superset.canvas.definition.schemas import empty_definition
+    from superset.commands.canvas.draft import (
+        ApplyCanvasDraftOperationsCommand,
+        CreateCanvasDraftCommand,
+        draft_payload,
+    )
+    from superset.widgets.builtin import Markdown
+
+    definition = empty_definition()
+    definition["root"]["children"] = ["notes"]
+    definition["nodes"]["notes"] = {
+        "widgetType": "markdown",
+        "schemaVersion": Markdown.schema_version,
+        "props": {},
+        "layout": {},
+    }
+    mocker.patch(f"{DRAFT}.CanvasDAO.load", return_value=definition)
+    mocker.patch(f"{DRAFT}.security_manager.can_access", return_value=True)
+    draft = CreateCanvasDraftCommand(7).run()
+    draft, _ = ApplyCanvasDraftOperationsCommand(
+        draft.token,
+        draft.revision,
+        ops(
+            {
+                "op": "place",
+                "id": "notes",
+                "layout": {"col": 1, "row": 3, "colSpan": 24, "rowSpan": 1},
+            }
+        ),
+    ).run()
+
+    assert draft_payload(draft, resolved=False)["changes"] == [
+        {"kind": "moved", "nodeId": "notes", "by": "user"}
+    ]
+
+
+def test_a_draft_is_empty_only_until_a_step_is_taken(
+    store: Store, mocker: MockerFixture
+) -> None:
+    """
+    What the banner offers Save on.
+
+    A step that lists nothing still counts. Changing a canvas setting names no
+    node, so it is summarised as nothing at all -- and read off the list, a
+    draft that only changed a setting would be the one kind of change nobody
+    could keep.
+    """
+    from superset.commands.canvas import draft as drafts
+
+    dao: Any = drafts.CanvasDAO
+    dao.load.return_value = empty_definition()
+
+    draft = drafts.CreateCanvasDraftCommand(7).run()
+    assert drafts.draft_payload(draft, resolved=False)["empty"] is True
+
+    draft, _ = drafts.ApplyCanvasDraftOperationsCommand(
+        draft.token,
+        0,
+        ops({"op": "set_settings", "key": "display", "value": {"hiddenTitles": []}}),
+    ).run()
+    payload = drafts.draft_payload(draft, resolved=False)
+
+    assert payload["changes"] == []
+    assert payload["empty"] is False
+
+
+def test_a_swap_is_listed_as_a_move(store: Store, mocker: MockerFixture) -> None:
+    """
+    Exchanging two widgets' places moves them; it does not reshape or edit
+    them. Listed as an edit it was tagged in the colour content changes use,
+    and outlined like one.
+    """
+    from superset.commands.canvas import draft as drafts
+
+    definition = empty_definition()
+    definition["root"]["children"] = ["a", "b"]
+    for index, node_id in enumerate(("a", "b")):
+        definition["nodes"][node_id] = {
+            "widgetType": "markdown",
+            "schemaVersion": 1,
+            "props": {},
+            "layout": {"col": 1, "row": index * 2 + 1, "colSpan": 24, "rowSpan": 2},
+        }
+    dao: Any = drafts.CanvasDAO
+    dao.load.return_value = definition
+
+    draft = drafts.CreateCanvasDraftCommand(7).run()
+    draft, _ = drafts.ApplyCanvasDraftOperationsCommand(
+        draft.token, 0, ops({"op": "swap", "id": "a", "partner": "b"})
+    ).run()
+
+    assert drafts.draft_payload(draft, resolved=False)["changes"] == [
+        {"kind": "moved", "nodeId": "a", "by": "user"}
+    ]
+
+
+def test_carrying_a_widget_to_another_grid_is_a_move_not_a_resize(
+    store: Store, mocker: MockerFixture
+) -> None:
+    """
+    A layout is in its own grid's units.
+
+    Taken from a twelve-column group onto a twenty-four-column canvas, a
+    widget's span is doubled to keep the width it had. Compared as numbers
+    that reads as a resize, and the widget wore a tag for something nobody
+    did to it.
+    """
+    from superset.commands.canvas import draft as drafts
+
+    definition = empty_definition()
+    definition["root"]["children"] = ["g"]
+    definition["nodes"]["g"] = {
+        "widgetType": "group",
+        "schemaVersion": 1,
+        "props": {},
+        "layout": {"col": 1, "row": 1, "colSpan": 24, "rowSpan": 4},
+        "children": ["c"],
+    }
+    definition["nodes"]["c"] = {
+        "widgetType": "markdown",
+        "schemaVersion": 1,
+        "props": {},
+        "layout": {"col": 1, "row": 1, "colSpan": 4, "rowSpan": 2},
+    }
+    dao: Any = drafts.CanvasDAO
+    dao.load.return_value = definition
+
+    draft = drafts.CreateCanvasDraftCommand(7).run()
+    draft, _ = drafts.ApplyCanvasDraftOperationsCommand(
+        draft.token,
+        0,
+        ops(
+            {
+                "op": "move",
+                "id": "c",
+                "parent": "root",
+                "index": 1,
+                # Four of the group's twelve columns, carried across as eight
+                # of the canvas's twenty-four.
+                "layout": {"col": 1, "row": 5, "colSpan": 8, "rowSpan": 2},
+            }
+        ),
+    ).run()
+
+    assert drafts.draft_payload(draft, resolved=False)["changes"] == [
+        {"kind": "moved", "nodeId": "c", "by": "user"}
+    ]
+
+
+def test_a_move_within_one_grid_still_reports_a_changed_span(
+    store: Store, mocker: MockerFixture
+) -> None:
+    """
+    Only a move between grids is exempt. Staying put, the spans mean the same
+    thing on both sides of the operation, so a changed one is a real resize.
+    """
+    from superset.commands.canvas import draft as drafts
+
+    definition = empty_definition()
+    definition["root"]["children"] = ["a"]
+    definition["nodes"]["a"] = {
+        "widgetType": "markdown",
+        "schemaVersion": 1,
+        "props": {},
+        "layout": {"col": 1, "row": 1, "colSpan": 4, "rowSpan": 2},
+    }
+    dao: Any = drafts.CanvasDAO
+    dao.load.return_value = definition
+
+    draft = drafts.CreateCanvasDraftCommand(7).run()
+    draft, _ = drafts.ApplyCanvasDraftOperationsCommand(
+        draft.token,
+        0,
+        ops(
+            {
+                "op": "move",
+                "id": "a",
+                "parent": "root",
+                "index": 0,
+                "layout": {"col": 1, "row": 1, "colSpan": 10, "rowSpan": 2},
+            }
+        ),
+    ).run()
+
+    assert drafts.draft_payload(draft, resolved=False)["changes"] == [
+        {"kind": "resized", "nodeId": "a", "by": "user"}
+    ]
+
+
+def test_replays_keep_widgets_until_a_later_request_places_them(
+    store: Store, mocker: MockerFixture
+) -> None:
+    from superset.commands.canvas import draft as drafts
+
+    draft = drafts.CreateCanvasDraftCommand(7).run()
+    add = {"op": "add", "id": "app", "widgetType": "chart"}
+    draft, logged = drafts.ApplyCanvasDraftOperationsCommand(
+        draft.token, 0, ops(add)
+    ).run()
+    first = logged[0]["widgetId"]
+    draft, _ = drafts.ApplyCanvasDraftOperationsCommand(
+        draft.token, 1, ops({"op": "remove", "id": "app"}, add)
+    ).run()
+    assert first in drafts.load_draft(draft.token).widgets
+    draft = drafts.RewindCanvasDraftCommand(draft.token, 2).run()
+    draft = drafts.RewindCanvasDraftCommand(draft.token, 3, forward=True).run()
+    draft, _ = drafts.ApplyCanvasDraftOperationsCommand(
+        draft.token,
+        4,
+        ops(
+            {
+                "op": "place",
+                "id": "app",
+                "layout": {"col": 1, "row": 1, "colSpan": 6, "rowSpan": 2},
+            }
+        ),
+    ).run()
+    assert first in drafts.load_draft(draft.token).widgets
+    command = mocker.patch(f"{DRAFT}.ApplyCanvasOperationsCommand")
+    drafts.CommitCanvasDraftCommand(draft.token, 5).run()
+    assert first in command.call_args.kwargs["widgets"]
+
+
+def test_a_draft_reads_a_widget_the_canvas_dropped_only_if_still_placeable(
+    store: Store, widget_types: FakeResolver
+) -> None:
+    from superset.commands.canvas.draft import CreateCanvasDraftCommand
+
+    draft = CreateCanvasDraftCommand(7).run()
+    draft.definition = {
+        **empty_definition(),
+        "nodes": {
+            "a": {"widgetId": "chart-secret", "layout": {}},
+            "b": {"widgetId": "chart-1", "layout": {}},
+        },
+    }
+
+    resolver = draft.resolver()
+
+    assert set(resolver.widgets({"chart-secret", "chart-1"})) == {"chart-1"}
+    assert resolver.widget_types({"chart-secret"}) == {}
+
+
+def test_discarding_a_draft_mid_write_is_a_conflict(store: Store) -> None:
+    from superset.commands.canvas import draft as drafts
+
+    draft = drafts.CreateCanvasDraftCommand(7).run()
+    store.add(f"{drafts._cache_key(draft.token)}:lock", "writer")
+
+    with pytest.raises(DraftConflictError):
+        drafts.DeleteCanvasDraftCommand(draft.token).run()
+    assert drafts.load_draft(draft.token).token == draft.token
+
+
+def test_a_request_carries_a_bounded_number_of_operations() -> None:
+    from pydantic import ValidationError
+
+    from superset.canvas.definition.schemas import MAX_OPS_PER_REQUEST
+
+    op = {"op": "remove", "id": "a"}
+    DraftOperationsRequest.model_validate(
+        {"revision": 0, "ops": [op] * MAX_OPS_PER_REQUEST}
+    )
+    with pytest.raises(ValidationError):
+        DraftOperationsRequest.model_validate(
+            {"revision": 0, "ops": [op] * (MAX_OPS_PER_REQUEST + 1)}
+        )

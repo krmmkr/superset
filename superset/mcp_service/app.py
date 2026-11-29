@@ -268,11 +268,11 @@ Canvases and widgets (requires CANVAS feature flag):
 - update_canvas: Change a canvas' title, slug or description
 - create_canvas_draft: Start a private draft of a canvas and get its token and link
 - get_canvas_draft: Read a draft
-- get_canvas_settings_schema: Get the schema for canvas settings (display.cardStyles, colors, refresh, crossFilters)
 - apply_canvas_draft_ops: Change a draft through operations
 - commit_canvas_draft: Publish a draft (only when the user asks to publish)
 - delete_canvas_draft: Discard a draft
 - preview_widget: Run a placement's query and check what it would render
+- get_canvas_data: Get bounded data across a canvas' widgets for analytical questions
 - list_widget_types: List the widget types a canvas can place
 - get_widget_control_schema: Get a widget type's props schema
 - list_widgets: List saved widgets with filtering and search (1-based pagination)
@@ -863,8 +863,8 @@ from superset.mcp_service.canvas.tool import (  # noqa: F401, E402
     create_canvas_draft,
     delete_canvas_draft,
     get_canvas,
+    get_canvas_data,
     get_canvas_draft,
-    get_canvas_settings_schema,
     list_canvases,
     preview_widget,
     update_canvas,
@@ -1101,11 +1101,11 @@ CANVAS_TOOLS = (
     "update_canvas",
     "create_canvas_draft",
     "get_canvas_draft",
-    "get_canvas_settings_schema",
     "apply_canvas_draft_ops",
     "commit_canvas_draft",
     "delete_canvas_draft",
     "preview_widget",
+    "get_canvas_data",
     "list_widget_types",
     "get_widget_control_schema",
     "list_widgets",

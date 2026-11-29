@@ -16,23 +16,24 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { useCallback, useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
-import type { canvas as canvasApi } from '@apache-superset/core';
+import type { ScopeKind } from 'src/core/canvas/types';
 import { t } from '@apache-superset/core/translation';
-import { getClientErrorObject, SupersetClient } from '@superset-ui/core';
+import { Alert } from '@apache-superset/core/components';
 import { Button, EmptyState } from '@superset-ui/core/components';
 import { useToasts } from 'src/components/MessageToasts/withToasts';
-import ActiveFiltersBar from './ActiveFiltersBar';
+import { chat, useChat } from 'src/core';
+import { LOG_ACTIONS_CANVAS_CHAT_PANEL } from 'src/logger/LogUtils';
+import { useCanvasLogger } from './useCanvasLogger';
 import CanvasGrid, { EventValues, ScopeValues } from './CanvasGrid';
 import DraftBanner from './DraftBanner';
 import CanvasToolbar from './CanvasToolbar';
-import CssEditorModal from './CssEditorModal';
 import { useDraftActions } from './useDraftActions';
 import { useDraftHistory } from './useDraftHistory';
+import { usePublishActiveCanvas } from './useActiveCanvas';
 import { useStartDraft } from './useStartDraft';
 import { useCanvasLayout } from './useCanvasLayout';
-import { DRAFT_TOKEN_HEADER } from './useCanvasDefinition';
 import {
   CanvasSelectionContext,
   useCanvasSelectionState,
@@ -44,11 +45,7 @@ interface CanvasBodyProps {
   result: CanvasDefinitionResult;
   reload: () => void;
   values: ScopeValues;
-  onValueChange: (
-    kind: canvasApi.ScopeKind,
-    nodeId: string,
-    value: unknown,
-  ) => void;
+  onValueChange: (kind: ScopeKind, nodeId: string, value: unknown) => void;
   /** Values published under kinds other than the three scope kinds. */
   events?: EventValues;
   /** Records a value a widget published, for the nodes its scope reaches. */
@@ -56,6 +53,11 @@ interface CanvasBodyProps {
   refreshKeys: Record<string, number>;
   /** Set while a draft is open; layout writes then go to the draft. */
   draftToken?: string;
+  /**
+   * The open draft ended elsewhere -- published by an agent through the same
+   * token, committed or discarded in another tab -- or expired.
+   */
+  draftGone?: boolean;
   /** The version being previewed; widgets read their data from it. */
   versionUuid?: string;
   /** Starts a draft and shows it. */
@@ -72,10 +74,24 @@ interface CanvasBodyProps {
    * lift all of that into the page, the page lends this a node in its header.
    */
   toolbarSlot?: HTMLElement | null;
-  /** Current canvas-level custom CSS string. */
-  canvasCss?: string;
-  /** Invoked after custom CSS is saved via the CSS editor modal. */
-  onCssSaved?: (nextCss: string) => void;
+  /**
+   * What the page knows about the canvas, for telling extensions which one is
+   * open. Left out while the page has nothing current to say.
+   */
+  active?: {
+    title?: string;
+    /** Revision of the definition the page has loaded. */
+    revision: number;
+    /**
+     * Whether `draftToken`'s own definition has loaded, and the draft has not
+     * since turned out to be gone.
+     */
+    draftLoaded: boolean;
+    /** Whether the last refresh of the draft failed. */
+    draftRefreshFailed: boolean;
+    /** The saved version rendered in place of the canvas, if any. */
+    previewedVersion?: { uuid: string; number: number };
+  };
 }
 
 /**
@@ -93,15 +109,17 @@ export default function CanvasBody({
   onPublish,
   refreshKeys,
   draftToken,
+  draftGone = false,
   versionUuid,
   onDraftOpened,
   onDraftClosed,
   isEmpty,
   toolbarSlot,
-  canvasCss = '',
-  onCssSaved,
+  active,
 }: CanvasBodyProps) {
   const layout = useCanvasLayout(canvasId, result, reload, draftToken);
+  const { chat: registeredChat } = useChat();
+  const log = useCanvasLogger(canvasId, { isDraft: Boolean(draftToken) });
   const { addDangerToast } = useToasts();
   // A write that doesn't land is said once, where the user is looking. A
   // notice above the canvas is off-screen on anything taller than the window,
@@ -114,7 +132,6 @@ export default function CanvasBody({
   }, [error, addDangerToast, dismissError]);
   // True while the draft is being published or discarded.
   const [committing, setCommitting] = useState(false);
-  const [cssOpen, setCssOpen] = useState(false);
   const actions = useDraftActions(
     draftToken,
     // The revision the layout writes have reached, not the one the definition
@@ -123,35 +140,46 @@ export default function CanvasBody({
     layout.revision,
     onDraftClosed,
     setCommitting,
+    canvasId,
   );
-  const history = useDraftHistory(draftToken, layout.revision, result, reload);
+  // A step moves the draft on before the refetch shows it, so a gesture made
+  // meanwhile is based on the step's revision rather than conflicting.
+  const history = useDraftHistory(
+    draftToken,
+    layout.revision,
+    result,
+    reload,
+    layout.adopt,
+  );
+  // Here rather than in the page: whether a change to the draft is in flight,
+  // and the revision it has reached, are only known here.
+  usePublishActiveCanvas(
+    active?.title === undefined
+      ? undefined
+      : {
+          id: canvasId,
+          title: active.title,
+          revision: active.revision,
+          draftToken,
+          draftLoaded: active.draftLoaded && !versionUuid,
+          draftRevision: layout.revision,
+          draftPending:
+            active.draftRefreshFailed ||
+            layout.saving ||
+            committing ||
+            history.busy ||
+            Boolean(history.settling),
+          previewedVersion: versionUuid ? active.previewedVersion : undefined,
+        },
+  );
   const { start, starting } = useStartDraft(canvasId, onDraftOpened);
   // Changes are made in a plan; the published canvas is read-only even for
   // someone who may edit it. Editing also stops once a publish starts: the
   // commit names a revision and then deletes the draft, so a change accepted
   // after that read would be replayed by nothing. The single place this
   // policy is decided.
-  const editable = result.canEdit && Boolean(draftToken) && !committing;
-  const applyDraftOps = useCallback(
-    async (ops: Record<string, unknown>[]) => {
-      if (!draftToken) return;
-      try {
-        await SupersetClient.request({
-          method: 'PATCH',
-          endpoint: '/api/v1/canvas/draft',
-          headers: { [DRAFT_TOKEN_HEADER]: draftToken },
-          jsonPayload: { revision: layout.revision, ops },
-        });
-        reload();
-      } catch (err) {
-        const { error: msg } = await getClientErrorObject(
-          err as Parameters<typeof getClientErrorObject>[0],
-        );
-        addDangerToast(msg ?? t('Failed to update widget'));
-      }
-    },
-    [draftToken, layout.revision, reload, addDangerToast],
-  );
+  const editable =
+    result.canEdit && Boolean(draftToken) && !draftGone && !committing;
   // Held here rather than in the grid: `editable` and the placements are
   // already here, and this is above the toolbar as well as the canvas, so an
   // action on the selected widget has somewhere to live later.
@@ -159,10 +187,17 @@ export default function CanvasBody({
     editable,
     placements: layout.placements,
   });
+  // A rejected write is shown at the placement its issue points at.
+  const { errorAt } = layout;
+  const { select } = selection;
+  useEffect(() => {
+    if (errorAt) select(errorAt);
+  }, [errorAt, select]);
   const toolbar = (
     <CanvasToolbar
       canEdit={result.canEdit}
-      draftToken={draftToken}
+      // Undo, redo and their shortcuts go with a draft that is gone.
+      draftToken={draftGone ? undefined : draftToken}
       onEnter={start}
       // Held while a drag or resize is still in flight or queued: a commit
       // then would publish the older revision and delete the draft,
@@ -171,77 +206,77 @@ export default function CanvasBody({
       history={history}
       actions={actions}
       starting={starting}
-      onOpenCss={() => setCssOpen(true)}
     />
   );
-  const clearFilter = (kind: canvasApi.ScopeKind, nodeId: string) =>
-    onValueChange(kind, nodeId, undefined);
-  const clearAllFilters = () => {
-    for (const kind of ['filter', 'crossFilter'] as const) {
-      for (const nodeId of Object.keys(values[kind] ?? {})) {
-        if (values[kind]?.[nodeId] !== undefined) {
-          onValueChange(kind, nodeId, undefined);
-        }
-      }
-    }
-  };
   return (
     <CanvasSelectionContext.Provider value={selection}>
       {toolbarSlot ? createPortal(toolbar, toolbarSlot) : toolbar}
-      {draftToken && (
-        <>
-          <DraftBanner
-            history={history}
-            actions={actions}
-            saving={layout.saving}
-            changes={result.changes}
-            titles={result.titles}
-          />
-          <CssEditorModal
-            show={cssOpen}
-            canvasId={canvasId}
-            initialCss={canvasCss}
-            onSaved={nextCss => onCssSaved?.(nextCss)}
-            onHide={() => setCssOpen(false)}
-          />
-        </>
+      {/* What the draft holds comes from the layout, which every write
+          updates, rather than from the fetched definition, which does not
+          catch up until the next poll. */}
+      {draftToken && draftGone && (
+        <Alert
+          type="info"
+          showIcon
+          closable={false}
+          message={t(
+            'This draft was published, discarded or expired elsewhere.',
+          )}
+          action={
+            <Button
+              buttonStyle="primary"
+              buttonSize="small"
+              onClick={onDraftClosed}
+              data-test="canvas-draft-gone-leave"
+            >
+              {t('Show the published canvas')}
+            </Button>
+          }
+        />
+      )}
+      {draftToken && !draftGone && (
+        <DraftBanner
+          history={history}
+          actions={actions}
+          saving={layout.saving}
+          changes={layout.changes ?? result.changes}
+          empty={layout.empty ?? result.empty}
+          titles={result.titles}
+        />
       )}
       {isEmpty ? (
         <EmptyState
           size="medium"
-          title={t('This canvas is empty')}
-          description={t('Ask the chat to add widgets to it.')}
-        >
-          {result.canEdit && !draftToken && (
-            <Button type="primary" loading={starting} onClick={start}>
-              {t('Start editing')}
-            </Button>
-          )}
-        </EmptyState>
+          image="empty-charts.svg"
+          title={t('Your canvas is empty')}
+          description={t('Tell the AI assistant what you want to see.')}
+          {...(registeredChat && {
+            buttonText: t('Open AI assistant'),
+            buttonAction: () => {
+              chat.setDisplayMode('panel');
+              chat.open();
+              log(LOG_ACTIONS_CANVAS_CHAT_PANEL, {
+                open: true,
+                trigger: 'empty_state',
+              });
+            },
+          })}
+        />
       ) : (
-        <>
-          <ActiveFiltersBar
-            values={values}
-            titles={result.titles}
-            onClear={clearFilter}
-            onClearAll={clearAllFilters}
-          />
-          <CanvasGrid
-            canvasId={canvasId}
-            result={result}
-            values={values}
-            onValueChange={onValueChange}
-            events={events}
-            onPublish={onPublish}
-            refreshKeys={refreshKeys}
-            layout={layout}
-            editable={editable}
-            // Widgets read their data from the draft while one is open.
-            draftToken={draftToken}
-            versionUuid={versionUuid}
-            onApplyOps={draftToken ? applyDraftOps : undefined}
-          />
-        </>
+        <CanvasGrid
+          canvasId={canvasId}
+          result={result}
+          values={values}
+          onValueChange={onValueChange}
+          events={events}
+          onPublish={onPublish}
+          refreshKeys={refreshKeys}
+          layout={layout}
+          editable={editable}
+          // Widgets read their data from the draft while one is open.
+          draftToken={draftToken}
+          versionUuid={versionUuid}
+        />
       )}
     </CanvasSelectionContext.Provider>
   );

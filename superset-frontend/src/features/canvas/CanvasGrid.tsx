@@ -16,42 +16,31 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { ReactNode, useCallback, useMemo, useState } from 'react';
-import type { canvas as canvasApi } from '@apache-superset/core';
+import { ReactNode, useMemo } from 'react';
+import type {
+  CanvasChild,
+  CanvasColors,
+  CanvasEvent,
+  FilterValue,
+  ScopeKind,
+} from 'src/core/canvas/types';
 import { t } from '@apache-superset/core/translation';
-import { css, styled } from '@apache-superset/core/theme';
-import {
-  Button,
-  Icons,
-  Input,
-  Popover,
-  Switch,
-  Tag,
-  Tooltip,
-} from '@superset-ui/core/components';
+import { css, styled, SupersetTheme } from '@apache-superset/core/theme';
 import { ErrorBoundary } from 'src/components/ErrorBoundary';
 import { useWidgetRenderers } from 'src/core';
 import CanvasGridSurface from './CanvasGridSurface';
 import type { CanvasLayout } from './useCanvasLayout';
-import {
-  CanvasDefinitionResult,
-  CardStyle,
-  DraftChange,
-  GridPlacement,
-} from './types';
-import { MARKS, OUTLINED } from './changeMarks';
-import {
-  CanvasDraftContext,
-  CanvasFilterValuesContext,
-  CanvasVersionContext,
-} from './useWidgetRows';
+import { CanvasDefinitionResult, DraftChange } from './types';
+import { CONTENT } from './changeMarks';
+import { CanvasDraftContext, CanvasVersionContext } from './useWidgetRows';
 import { CanvasDragProvider } from './useCanvasDrag';
-import { CanvasActiveTabContext } from './widgetChrome';
+import { useCanvasLogger } from './useCanvasLogger';
+import { LOG_ACTIONS_CANVAS_ERROR } from 'src/logger/LogUtils';
 import { fitPlacements } from './resolveGrid';
-import { resolveEffectiveTargets } from './scopeUtils';
+import { CARD_PADDING_UNITS } from './widgetChrome';
 
 /** Current values set by nodes, per scope kind, by node id. */
-export type ScopeValues = Record<canvasApi.ScopeKind, Record<string, unknown>>;
+export type ScopeValues = Record<ScopeKind, Record<string, unknown>>;
 
 export const emptyScopeValues = (): ScopeValues => ({
   filter: {},
@@ -62,14 +51,18 @@ export const emptyScopeValues = (): ScopeValues => ({
 /** Current values published under other kinds, by kind, by node id. */
 export type EventValues = Record<string, Record<string, unknown>>;
 
-const SCOPE_KINDS: ReadonlySet<string> = new Set<canvasApi.ScopeKind>([
+const SCOPE_KINDS: ReadonlySet<string> = new Set<ScopeKind>([
   'filter',
   'crossFilter',
   'customization',
 ]);
 
-const NO_VALUES: canvasApi.FilterValue[] = [];
-const NO_EVENTS: canvasApi.CanvasEvent[] = [];
+const NO_VALUES: FilterValue[] = [];
+const NO_EVENTS: CanvasEvent[] = [];
+const NO_MARKS: Record<string, DraftChange['kind']> = {};
+
+/** Leaf widgets that label themselves rather than take the card's title row. */
+const SELF_TITLED: ReadonlySet<string> = new Set(['filter.select']);
 
 /** The key the root grid's child order is reported under. */
 const ROOT_NODE_ID = 'root';
@@ -78,8 +71,8 @@ const ROOT_NODE_ID = 'root';
 function valuesByNode(
   scopes: Record<string, string[]>,
   values: Record<string, unknown>,
-): Record<string, canvasApi.FilterValue[]> {
-  const byNode: Record<string, canvasApi.FilterValue[]> = {};
+): Record<string, FilterValue[]> {
+  const byNode: Record<string, FilterValue[]> = {};
   Object.entries(scopes).forEach(([filterNodeId, targets]) => {
     if (values[filterNodeId] === undefined) return;
     targets.forEach(nodeId => {
@@ -95,8 +88,8 @@ function valuesByNode(
 function eventsByNode(
   scopes: Record<string, string[]>,
   events: EventValues,
-): Record<string, canvasApi.CanvasEvent[]> {
-  const byNode: Record<string, canvasApi.CanvasEvent[]> = {};
+): Record<string, CanvasEvent[]> {
+  const byNode: Record<string, CanvasEvent[]> = {};
   Object.entries(events).forEach(([kind, values]) => {
     Object.entries(valuesByNode(scopes, values)).forEach(
       ([nodeId, reaching]) => {
@@ -112,6 +105,9 @@ function eventsByNode(
   });
   return byNode;
 }
+
+const GridRoot = styled.div``;
+
 const Stack = styled.div`
   ${({ theme }) => css`
     display: flex;
@@ -120,85 +116,37 @@ const Stack = styled.div`
   `}
 `;
 
-/** Never squeezed by a long title, and no taller than the row it sits in. */
-const Mark = styled(Tag)`
-  ${({ theme }) => css`
-    flex: none;
-    margin: 0;
-    line-height: ${theme.sizeUnit * 5}px;
-  `}
-`;
+type CardMark = Extract<DraftChange['kind'], 'new' | 'edited'>;
 
-const Titled = styled.div<{
-  $mark?: DraftChange['kind'];
-  $bg?: string;
-  $borderless?: boolean;
-  $highlighted?: boolean;
-}>`
-  ${({ theme, $mark, $bg, $borderless, $highlighted }) => css`
-    position: relative;
+const CARD_MARK_BORDER: Record<CardMark, (theme: SupersetTheme) => string> = {
+  new: theme => theme.colorSuccess,
+  edited: theme => theme.colorInfo,
+};
+
+/**
+ * The surface a leaf widget sits on, styled like a dashboard tile. Not
+ * positioned, so a widget's chrome anchors to the grid cell around it.
+ */
+const Card = styled.div<{ $mark?: CardMark }>`
+  ${({ theme, $mark }) => css`
     height: 100%;
+    box-sizing: border-box;
     display: flex;
     flex-direction: column;
-    gap: ${theme.sizeUnit}px;
-    ${
-      $bg &&
-      css`
-        background: ${$bg};
-        border-radius: ${theme.borderRadius}px;
-      `
-    }
-    ${
-      $borderless &&
-      css`
-        border: none;
-        box-shadow: none;
-      `
-    }
-    ${
-      $highlighted &&
-      css`
-        box-shadow:
-          inset 0 0 0 1px ${theme.colorPrimaryBorder},
-          0 0 0 2px ${theme.colorPrimaryBg};
-        border-radius: ${theme.borderRadius}px;
-        transition: box-shadow 0.2s ease;
-      `
-    }
+    gap: ${theme.marginXS}px;
+    padding: ${theme.sizeUnit * CARD_PADDING_UNITS}px;
+    background-color: ${theme.dashboardTileBg ?? theme.colorBgContainer};
+    border: ${
+      theme.dashboardTileBorder ??
+      `${theme.lineWidth}px ${theme.lineType} ${theme.colorBorder}`
+    };
+    border-radius: ${theme.dashboardTileBorderRadius ?? theme.borderRadius}px;
+    box-shadow: ${theme.dashboardTileBoxShadow ?? 'none'};
     ${
       $mark &&
-      OUTLINED.has($mark) &&
       css`
-        /* Inset, so marking a widget moves nothing on the grid around it. */
-        box-shadow: inset 0 0 0 2px
-          ${$mark === 'new' ? theme.colorSuccess : theme.colorPrimary};
-        border-radius: ${theme.borderRadius}px;
+        border-color: ${CARD_MARK_BORDER[$mark](theme)};
       `
-    }
-  `}
-`;
-
-const ScopeBadge = styled.span<{ $floating?: boolean; $editable?: boolean }>`
-  ${({ theme, $floating, $editable }) => css`
-    ${
-      $floating &&
-      css`
-        position: absolute;
-        top: ${theme.sizeUnit}px;
-        right: ${$editable ? theme.sizeUnit * 31 : theme.sizeUnit * 1.5}px;
-        z-index: 2;
-      `
-    }
-    display: inline-flex;
-    align-items: center;
-    opacity: 0;
-    transition: opacity 0.15s ease;
-    .canvas-titled-card:hover &,
-    .canvas-titled-card:focus-within & {
-      opacity: 0.55;
-    }
-    &:hover {
-      opacity: 0.95;
     }
   `}
 `;
@@ -211,59 +159,25 @@ const ALIGNMENT = {
 } as const;
 
 /**
- * The title row: the widget's name, and what just happened to it.
+ * The title row. It reserves no room for the handles and the change mark: the
+ * surface draws those over the row on their own backdrop, centred on it.
  *
- * The same strip the handles occupy, and the same height as them
- * (`sizeUnit * 8`, see `Grip`), so the name, the tag, the grip, the remove
- * button and the menu all sit on one line. Left to its content height the row
- * hugged the widget's top edge and the text read as sitting on the border
- * rather than inside it.
- *
- * The clearances are the row's rather than the title's, because the handles
- * float over the row as a whole: an unnamed widget's tag would otherwise
- * start under the grip, and a long name would push the tag under the remove
- * button.
- *
- * The alignment is the row's rather than the text's for the same reason: the
- * name and the tag beside it read as one thing, and centring the text inside
- * its own box would leave the tag stranded at the far edge of the widget.
+ * The alignment is the row's rather than the text's, as `display.titleAlign`
+ * asks.
  */
-const TitleRow = styled.div<{
-  $align: 'left' | 'center' | 'right';
-  $editable?: boolean;
-}>`
-  ${({ theme, $align, $editable }) => css`
+const TitleRow = styled.div<{ $align: 'left' | 'center' | 'right' }>`
+  ${({ $align }) => css`
+    flex: none;
     display: flex;
-    flex-shrink: 0;
     align-items: center;
     justify-content: ${ALIGNMENT[$align]};
-    gap: ${theme.sizeUnit * 2}px;
     min-width: 0;
-    min-height: ${theme.sizeUnit * 8}px;
-    ${
-      $editable &&
-      css`
-        /* Clear of the grip: 4 units of corner, then its own 8. */
-        padding-left: ${theme.sizeUnit * 12}px;
-        /* Clear of the menu (5 units in, 8 wide) and the remove button beside it. */
-        padding-right: ${theme.sizeUnit * 21}px;
-      `
-    }
   `}
 `;
 
-/**
- * A widget's name, in the strip its handles share.
- *
- * The grip sits at the top left and the remove button and menu at the top
- * right, all absolutely positioned over this row, so the title is inset past
- * both rather than running under them. Horizontal room rather than a band of
- * its own: a tile is short, and a reserved strip above every title would cost
- * more of it than the handles do.
- */
+/** A widget's name, cut short rather than wrapped onto a second line. */
 const WidgetTitle = styled.div`
   ${({ theme }) => css`
-    /* Shrinks so the tag beside it is never the thing that gets cut. */
     min-width: 0;
     overflow: hidden;
     color: ${theme.colorTextHeading};
@@ -275,219 +189,11 @@ const WidgetTitle = styled.div`
   `}
 `;
 
-const WidgetSubtitle = styled.div<{
-  $align: 'left' | 'center' | 'right';
-  $editable?: boolean;
-}>`
-  ${({ theme, $align, $editable }) => css`
-    flex-shrink: 0;
-    ${
-      $editable &&
-      css`
-        padding-left: ${theme.sizeUnit * 12}px;
-        padding-right: ${theme.sizeUnit * 21}px;
-      `
-    }
-    text-align: ${$align};
-    color: ${theme.colorTextSecondary};
-    font-size: ${theme.fontSizeSM}px;
-    line-height: ${theme.lineHeightSM};
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  `}
-`;
-
-const TitledBody = styled.div`
+const CardBody = styled.div`
   flex: 1;
   min-height: 0;
   overflow: auto;
 `;
-
-function renderQuickWidgetSettings(
-  widgetType: string,
-  widgetProps: Record<string, unknown>,
-  updateWidgetProps: (
-    patch: Record<string, unknown>,
-    chromePatch?: Record<string, unknown>,
-  ) => void,
-): React.ReactNode {
-  const chrome =
-    (widgetProps.chrome as Record<string, unknown> | undefined) ?? {};
-  const toggleRows: Array<{
-    key: string;
-    label: string;
-    checked: boolean;
-    onChange: (checked: boolean) => void;
-  }> = [];
-
-  if (widgetType === 'echarts') {
-    toggleRows.push(
-      {
-        key: 'crossFilter',
-        label: t('Cross-filter'),
-        checked: Boolean(widgetProps.crossFilter),
-        onChange: checked => updateWidgetProps({ crossFilter: checked }),
-      },
-      {
-        key: 'legendShow',
-        label: t('Show legend'),
-        checked: Boolean(chrome.legendShow),
-        onChange: checked => updateWidgetProps({}, { legendShow: checked }),
-      },
-      {
-        key: 'labelShow',
-        label: t('Show labels'),
-        checked: Boolean(chrome.labelShow),
-        onChange: checked => updateWidgetProps({}, { labelShow: checked }),
-      },
-      {
-        key: 'showGridLines',
-        label: t('Grid lines'),
-        checked: chrome.showGridLines !== false,
-        onChange: checked => updateWidgetProps({}, { showGridLines: checked }),
-      },
-      {
-        key: 'stack',
-        label: t('Stacked'),
-        checked: Boolean(chrome.stack),
-        onChange: checked => updateWidgetProps({}, { stack: checked }),
-      },
-      {
-        key: 'horizontal',
-        label: t('Horizontal'),
-        checked: Boolean(chrome.horizontal),
-        onChange: checked => updateWidgetProps({}, { horizontal: checked }),
-      },
-    );
-  } else if (widgetType === 'ag-grid-table') {
-    toggleRows.push(
-      {
-        key: 'crossFilter',
-        label: t('Cross-filter'),
-        checked: Boolean(widgetProps.crossFilter),
-        onChange: checked => updateWidgetProps({ crossFilter: checked }),
-      },
-      {
-        key: 'searchable',
-        label: t('Search bar'),
-        checked: Boolean(widgetProps.searchable),
-        onChange: checked => updateWidgetProps({ searchable: checked }),
-      },
-      {
-        key: 'wrapText',
-        label: t('Wrap text'),
-        checked: Boolean(widgetProps.wrapText),
-        onChange: checked => updateWidgetProps({ wrapText: checked }),
-      },
-    );
-  } else if (widgetType === 'pivot-table') {
-    toggleRows.push(
-      {
-        key: 'crossFilter',
-        label: t('Cross-filter'),
-        checked: Boolean(widgetProps.crossFilter),
-        onChange: checked => updateWidgetProps({ crossFilter: checked }),
-      },
-      {
-        key: 'compactNumbers',
-        label: t('Compact numbers'),
-        checked: Boolean(widgetProps.compactNumbers),
-        onChange: checked => updateWidgetProps({ compactNumbers: checked }),
-      },
-      {
-        key: 'freezeRowFields',
-        label: t('Freeze row cols'),
-        checked: widgetProps.freezeRowFields !== false,
-        onChange: checked => updateWidgetProps({ freezeRowFields: checked }),
-      },
-    );
-  } else {
-    return null;
-  }
-
-  const sectionTitle =
-    widgetType === 'echarts'
-      ? t('Chart settings')
-      : widgetType === 'ag-grid-table'
-        ? t('Table settings')
-        : t('Pivot settings');
-
-  return (
-    <StylePopoverBody
-      onPointerDown={e => e.stopPropagation()}
-      data-test="canvas-widget-props-popover"
-    >
-      <PopoverSectionTitle>{sectionTitle}</PopoverSectionTitle>
-      {toggleRows.map(row => (
-        <StyleRow key={row.key}>
-          <span>{row.label}</span>
-          <Switch
-            size="small"
-            aria-label={row.label}
-            checked={row.checked}
-            onChange={row.onChange}
-          />
-        </StyleRow>
-      ))}
-      {widgetType === 'echarts' && (
-        <StyleRow>
-          <span>{t('Format')}</span>
-          <SwatchRow>
-            {(
-              [
-                ['none', t('Raw')],
-                ['compact', '1.2k'],
-                ['currency', '$'],
-                ['percent', '%'],
-              ] as const
-            ).map(([fmt, label]) => (
-              <Button
-                key={fmt}
-                size="small"
-                type={
-                  (chrome.numberFormat ?? 'none') === fmt
-                    ? 'primary'
-                    : 'default'
-                }
-                onClick={() => updateWidgetProps({}, { numberFormat: fmt })}
-              >
-                {label}
-              </Button>
-            ))}
-          </SwatchRow>
-        </StyleRow>
-      )}
-      {widgetType === 'ag-grid-table' && (
-        <StyleRow>
-          <span>{t('Density')}</span>
-          <SwatchRow>
-            {(
-              [
-                ['compact', 'S'],
-                ['normal', 'M'],
-                ['comfortable', 'L'],
-              ] as const
-            ).map(([density, label]) => (
-              <Button
-                key={density}
-                size="small"
-                type={
-                  (widgetProps.density ?? 'compact') === density
-                    ? 'primary'
-                    : 'default'
-                }
-                onClick={() => updateWidgetProps({ density })}
-              >
-                {label}
-              </Button>
-            ))}
-          </SwatchRow>
-        </StyleRow>
-      )}
-    </StylePopoverBody>
-  );
-}
 
 const Placeholder = styled.div`
   ${({ theme }) => css`
@@ -505,109 +211,11 @@ const Placeholder = styled.div`
   `}
 `;
 
-const QuickActions = styled.span<{ $floating?: boolean }>`
-  ${({ theme, $floating }) => css`
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-    ${
-      $floating &&
-      css`
-        position: absolute;
-        top: ${theme.sizeUnit * 1.5}px;
-        right: ${theme.sizeUnit * 21}px;
-        z-index: 2;
-      `
-    }
-    opacity: 0;
-    transition: opacity 0.15s ease;
-    .canvas-titled-card:hover &,
-    .canvas-titled-card:focus-within & {
-      opacity: 1;
-    }
-    .ant-btn {
-      width: 18px;
-      height: 18px;
-      min-width: 18px;
-      padding: 0;
-      border: none;
-      background: transparent;
-      box-shadow: none;
-      color: ${theme.colorTextQuaternary};
-      &:hover,
-      &:focus {
-        color: ${theme.colorTextSecondary};
-        background: transparent;
-      }
-    }
-  `}
-`;
-
-const StylePopoverBody = styled.div`
-  ${({ theme }) => css`
-    display: flex;
-    flex-direction: column;
-    gap: ${theme.sizeUnit * 2}px;
-    min-width: 256px;
-    max-width: 300px;
-    font-size: ${theme.fontSizeSM}px;
-  `}
-`;
-
-const PopoverSectionTitle = styled.div`
-  ${({ theme }) => css`
-    font-size: ${theme.fontSizeSM}px;
-    font-weight: ${theme.fontWeightStrong};
-    color: ${theme.colorTextSecondary};
-    padding-bottom: ${theme.sizeUnit}px;
-    border-bottom: 1px solid ${theme.colorBorderSecondary};
-  `}
-`;
-
-const StyleRow = styled.div`
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-`;
-
-const SwatchRow = styled.div`
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  flex-wrap: wrap;
-  gap: 4px;
-`;
-
-const SwatchButton = styled.button<{ $color?: string; $active?: boolean }>`
-  ${({ theme, $color, $active }) => css`
-    width: 20px;
-    height: 20px;
-    border-radius: 50%;
-    cursor: pointer;
-    background: ${$color || theme.colorBgContainer};
-    border: 2px solid ${$active ? theme.colorPrimary : theme.colorBorder};
-    padding: 0;
-  `}
-`;
-
-const CARD_BG_PRESETS = [
-  { label: 'Default', value: undefined },
-  { label: 'Blue', value: 'rgba(22, 119, 255, 0.10)' },
-  { label: 'Green', value: 'rgba(82, 196, 26, 0.10)' },
-  { label: 'Amber', value: 'rgba(250, 140, 22, 0.10)' },
-  { label: 'Purple', value: 'rgba(114, 46, 209, 0.10)' },
-] as const;
-
 export interface CanvasGridProps {
   canvasId: number;
   result: CanvasDefinitionResult;
   values: ScopeValues;
-  onValueChange: (
-    kind: canvasApi.ScopeKind,
-    nodeId: string,
-    value: unknown,
-  ) => void;
+  onValueChange: (kind: ScopeKind, nodeId: string, value: unknown) => void;
   events?: EventValues;
   onPublish?: (kind: string, nodeId: string, value: unknown) => void;
   /** Per node, how many automatic refreshes have reached it. */
@@ -624,8 +232,6 @@ export interface CanvasGridProps {
   draftToken?: string;
   /** The version being previewed; widgets read their data from it. */
   versionUuid?: string;
-  /** Apply draft operations (rename, set_settings, set_props) in edit mode. */
-  onApplyOps?: (ops: Record<string, unknown>[]) => Promise<void>;
 }
 
 /**
@@ -645,20 +251,18 @@ export default function CanvasGrid({
   editable,
   draftToken,
   versionUuid,
-  onApplyOps,
 }: CanvasGridProps) {
-  const [editingTitleNode, setEditingTitleNode] = useState<string | null>(null);
-  const [draftTitle, setDraftTitle] = useState('');
-  const [hoveredSourceId, setHoveredSourceId] = useState<string | null>(null);
   const getRenderer = useWidgetRenderers();
+  const log = useCanvasLogger(canvasId, {
+    isDraft: Boolean(draftToken),
+    versionUuid,
+  });
   const {
     definition,
     widgetTypes,
     gridColumns,
     chromeRows = {},
-    eventScopes,
     titles = {},
-    changes,
     widgets = {},
   } = result;
   // Span limits come from the layout rather than the fetched definition: a
@@ -667,7 +271,9 @@ export default function CanvasGrid({
   // Scopes come from the layout for the same reason: a scope follows the
   // tree, so a widget dragged from one group into another is driven by the
   // second group's filters from the moment the write lands -- not from the
-  // next refetch, which a canvas with polling off never makes.
+  // next refetch, which a canvas with polling off never makes. Events
+  // included: left on the fetched definition they were the one kind of wiring
+  // that stayed behind with the old container.
   const {
     placements,
     layouts,
@@ -676,6 +282,14 @@ export default function CanvasGrid({
     filterScopes,
     crossFilterScopes,
     customizationScopes,
+    eventScopes,
+    // What each widget is tagged with comes from the layout, which every
+    // write updates, and not from the fetched definition, which does not
+    // catch up until the next poll -- five seconds by default. The banner
+    // beside it was moved for this reason and the marks were left behind, so
+    // the count said one change while the widget still wore the tag of
+    // whatever was done to it last time.
+    changes,
     place,
     move,
     swap,
@@ -695,15 +309,8 @@ export default function CanvasGrid({
    * which is almost always: re-deriving placements that are already right
    * gains nothing and gives the two somewhere to disagree.
    */
-  const [activeTabs, setActiveTabs] = useState<Record<string, string>>({});
-  const onTabChange = useCallback((tabsId: string, activeTabId: string) => {
-    setActiveTabs(prev =>
-      prev[tabsId] === activeTabId ? prev : { ...prev, [tabsId]: activeTabId },
-    );
-  }, []);
-
-  const fitted = useMemo(() => {
-    const base =
+  const fitted = useMemo(
+    () =>
       fitPlacements(
         {
           childOrder: childOrder ?? {},
@@ -713,51 +320,16 @@ export default function CanvasGrid({
         layouts,
         ROOT_NODE_ID,
         definition.root.layout.columns,
-      ) ?? placements;
-    if (editable) return base;
-    const adjusted = { ...base };
-    for (const [nodeId, widgetType] of Object.entries(widgetTypes ?? {})) {
-      if (widgetType !== 'tabs' || !adjusted[nodeId]) continue;
-      const tabIds = childOrder?.[nodeId] ?? [];
-      const activeTabId = activeTabs[nodeId] ?? tabIds[0];
-      if (!activeTabId) continue;
-      const chrome = chromeRows[nodeId] ?? 1;
-      const tabHeaderRows = Math.max(2, chrome + 1);
-      const explicitRowSpan = definition.nodes[activeTabId]?.props?.rowSpan;
-      if (typeof explicitRowSpan === 'number' && explicitRowSpan >= 1) {
-        adjusted[nodeId] = {
-          ...adjusted[nodeId],
-          rowSpan: explicitRowSpan + tabHeaderRows,
-        };
-        continue;
-      }
-      const tabChildIds = childOrder?.[activeTabId] ?? [];
-      const tabPlacements = tabChildIds
-        .map(cid => base[cid])
-        .filter((p): p is GridPlacement => Boolean(p));
-      if (tabPlacements.length === 0) continue;
-      const maxRow = Math.max(
-        1,
-        ...tabPlacements.map(p => p.row + p.rowSpan - 1),
-      );
-      adjusted[nodeId] = {
-        ...adjusted[nodeId],
-        rowSpan: maxRow + tabHeaderRows,
-      };
-    }
-    return adjusted;
-  }, [
-    childOrder,
-    gridColumns,
-    chromeRows,
-    layouts,
-    placements,
-    definition.root.layout.columns,
-    definition.nodes,
-    editable,
-    widgetTypes,
-    activeTabs,
-  ]);
+      ) ?? placements,
+    [
+      childOrder,
+      gridColumns,
+      chromeRows,
+      layouts,
+      placements,
+      definition.root.layout.columns,
+    ],
+  );
 
   /**
    * A grid's children in reading order. The server's order wins where it has
@@ -771,67 +343,20 @@ export default function CanvasGrid({
     // from a server that predates it looks like. Rendering a canvas in the
     // order it was stored in is a stale preview; throwing here would be a
     // blank page.
-    (childOrder?.[nodeId] ?? children).filter(child => !removed.has(child));
+    // An id the layout knows but the definition does not yet (a widget an
+    // agent just added) is skipped until the next fetch brings its node.
+    (childOrder?.[nodeId] ?? children).filter(
+      child => !removed.has(child) && definition.nodes[child] !== undefined,
+    );
   // Props and schema version live on the placement for a structural widget,
   // and with the widget entity otherwise.
   const contentOf = (nodeId: string) => {
     const node = definition.nodes[nodeId];
     return node.widgetId ? widgets[node.widgetId] : node;
   };
-  const { gap, rowUnit, columns, widthMode, fixedWidth } =
-    definition.root.layout;
+  const { gap, rowUnit, columns } = definition.root.layout;
   const { colors, display, crossFilters } = definition.settings;
-  const scopeTargetsBySource = useMemo(() => {
-    const map: Record<string, string[]> = {};
-    const propsOf = (id: string) => {
-      const n = definition.nodes[id];
-      return (n?.widgetId ? widgets[n.widgetId]?.props : n?.props) as
-        | Record<string, unknown>
-        | undefined;
-    };
-    const addResolved = (
-      kind: canvasApi.ScopeKind,
-      scopes: Record<string, string[]> | undefined,
-      requireCrossFilterProp = false,
-    ) => {
-      for (const [sourceId, targets] of Object.entries(scopes ?? {})) {
-        if (targets.length === 0) continue;
-        if (requireCrossFilterProp && !propsOf(sourceId)?.crossFilter) continue;
-        const effective = resolveEffectiveTargets(
-          kind,
-          sourceId,
-          targets,
-          propsOf,
-        );
-        if (effective.length > 0) {
-          map[sourceId] = [
-            ...new Set([...(map[sourceId] ?? []), ...effective]),
-          ];
-        }
-      }
-    };
-    addResolved('filter', filterScopes);
-    if (crossFilters.enabled) {
-      addResolved('crossFilter', crossFilterScopes, true);
-    }
-    addResolved('customization', customizationScopes);
-    return map;
-  }, [
-    filterScopes,
-    crossFilterScopes,
-    customizationScopes,
-    crossFilters.enabled,
-    definition.nodes,
-    widgets,
-  ]);
-  const highlightedTargets = useMemo(
-    () =>
-      hoveredSourceId
-        ? new Set(scopeTargetsBySource[hoveredSourceId] ?? [])
-        : new Set<string>(),
-    [hoveredSourceId, scopeTargetsBySource],
-  );
-  const sharedColors = useMemo<canvasApi.CanvasColors>(
+  const sharedColors = useMemo<CanvasColors>(
     () => ({ scheme: colors.scheme, labelColors: colors.labelColors }),
     [colors.scheme, colors.labelColors],
   );
@@ -844,15 +369,24 @@ export default function CanvasGrid({
    * marking it "Moved" would hide that. Within a kind the newest wins, and
    * the list arrives newest first.
    */
-  const marks = useMemo(() => {
-    const found: Record<string, DraftChange['kind']> = {};
+  const found = useMemo(() => {
+    const byNode: Record<string, DraftChange['kind']> = {};
     (changes ?? []).forEach(({ nodeId, kind }) => {
-      const held = found[nodeId];
-      if (held && (OUTLINED.has(held) || !OUTLINED.has(kind))) return;
-      found[nodeId] = kind;
+      const held = byNode[nodeId];
+      if (held && (CONTENT.has(held) || !CONTENT.has(kind))) return;
+      byNode[nodeId] = kind;
     });
-    return found;
+    return byNode;
   }, [changes]);
+  const rootChildren = orderOf(ROOT_NODE_ID, definition.root.children);
+  // Everything on a never-saved canvas is new, so marking it says nothing.
+  const neverSaved =
+    rootChildren.length > 0 && rootChildren.every(id => found[id] === 'new');
+  const marks = neverSaved ? NO_MARKS : found;
+  /** Whether a node holds no other widgets, and so sits on a card. */
+  const isLeaf = (nodeId: string) =>
+    definition.nodes[nodeId]?.children === undefined &&
+    gridColumns[nodeId] === undefined;
 
   const filtersByNode = useMemo(
     () => valuesByNode(filterScopes, values.filter),
@@ -887,11 +421,13 @@ export default function CanvasGrid({
     <CanvasGridSurface
       parentId={parentId}
       chromeAbove={chromeAbove}
+      chromeRows={chromeRows[parentId] ?? 0}
       childIds={childIds}
       columns={gridColumnCount}
       gap={gap}
       rowUnit={rowUnit}
       isContainer={nodeId => gridColumns[nodeId] !== undefined}
+      isCard={isLeaf}
       // What the widget is, rather than its id: the id is a slug nobody chose.
       labelOf={nodeId => widgetTypes[nodeId] ?? nodeId}
       placements={fitted}
@@ -903,6 +439,7 @@ export default function CanvasGrid({
       onMove={move}
       onRemove={remove}
       renderNode={render}
+      marks={marks}
       depth={depth}
     />
   );
@@ -929,24 +466,49 @@ export default function CanvasGrid({
 
     const Renderer = getRenderer(widgetType);
     if (Renderer === undefined) {
+      // Its extension isn't loaded on this page, say: the type id means
+      // nothing to a viewer.
       return (
         <Placeholder>
-          {t('No renderer for widget type "%s"', widgetType)}
+          <span>{t('This widget is unavailable')}</span>
         </Placeholder>
       );
     }
 
-    const childNodes: canvasApi.CanvasChild[] = childIds.map(childId => ({
-      nodeId: childId,
-      widgetType: widgetTypes[childId],
-      props: contentOf(childId)?.props,
-      layout: definition.nodes[childId].layout,
-      element: renderNode(childId, depth + 1),
-    }));
+    // Built on first read: a grid container renders its children through
+    // `renderGrid` and never reads `element`, so building it eagerly doubled
+    // the work at every level of nesting.
+    const childNodes: CanvasChild[] = childIds.map(childId => {
+      let element: ReactNode | undefined;
+      return {
+        nodeId: childId,
+        widgetType: widgetTypes[childId],
+        props: contentOf(childId)?.props,
+        layout: definition.nodes[childId].layout,
+        get element() {
+          element ??= renderNode(childId, depth + 1);
+          return element;
+        },
+      };
+    });
     const childGridColumns = gridColumns[nodeId];
     const title = titles[nodeId];
     const widget = (
-      <ErrorBoundary>
+      // A widget that throws during render is otherwise reported nowhere:
+      // `ErrorBoundary` renders an alert and tells no one. Only the error's
+      // name and the widget's identity are recorded -- a component stack from
+      // a data-bound widget routinely embeds the values it was rendering.
+      <ErrorBoundary
+        onError={(error: Error) =>
+          log(LOG_ACTIONS_CANVAS_ERROR, {
+            scope: 'widget_render',
+            error_type: error.name,
+            widget_type: widgetType,
+            placement_id: nodeId,
+            has_err: true,
+          })
+        }
+      >
         <Renderer
           canvasId={canvasId}
           nodeId={nodeId}
@@ -997,299 +559,25 @@ export default function CanvasGrid({
         />
       </ErrorBoundary>
     );
+    if (!isLeaf(nodeId)) return widget;
+    // The change tag is the surface's, drawn over the title row beside the
+    // handles; see `CanvasGridSurface`.
     const mark = marks[nodeId];
-    const cardStyle = display.cardStyles?.[nodeId];
-    const effectiveTitle = cardStyle?.hideTitle ? undefined : title;
-    const subtitle = cardStyle?.subtitle;
-    const titleAlign = cardStyle?.titleAlign ?? display.titleAlign ?? 'left';
-    const canQuickEdit = editable && Boolean(onApplyOps);
-    const sourceTargets = scopeTargetsBySource[nodeId];
-    const isScopeSource = Boolean(sourceTargets && sourceTargets.length > 0);
-    const isHighlighted = highlightedTargets.has(nodeId);
-    const isEditingTitle = canQuickEdit && editingTitleNode === nodeId;
-    const commitTitle = () => {
-      const nextName = draftTitle.trim();
-      setEditingTitleNode(null);
-      if (nextName && nextName !== title && onApplyOps) {
-        void onApplyOps([{ op: 'rename', id: nodeId, name: nextName }]);
-      }
-    };
-    const updateCardStyle = (patch: Partial<CardStyle>) => {
-      if (!onApplyOps) return;
-      const merged: CardStyle = { ...cardStyle, ...patch };
-      if (!merged.backgroundColor) delete merged.backgroundColor;
-      if (!merged.subtitle) delete merged.subtitle;
-      const nextCardStyles = {
-        ...display.cardStyles,
-        [nodeId]: merged,
-      };
-      void onApplyOps([
-        {
-          op: 'set_settings',
-          key: 'display',
-          value: { ...display, cardStyles: nextCardStyles },
-        },
-      ]);
-    };
-    const widgetProps = (contentOf(nodeId)?.props ?? {}) as Record<
-      string,
-      unknown
-    >;
-    const updateWidgetProps = (
-      patch: Record<string, unknown>,
-      chromePatch?: Record<string, unknown>,
-    ) => {
-      if (!onApplyOps) return;
-      const nextProps: Record<string, unknown> = { ...widgetProps, ...patch };
-      if (chromePatch) {
-        const prevChrome =
-          (widgetProps.chrome as Record<string, unknown> | undefined) ?? {};
-        nextProps.chrome = { ...prevChrome, ...chromePatch };
-      }
-      void onApplyOps([
-        {
-          op: 'set_props',
-          id: nodeId,
-          props: nextProps,
-        },
-      ]);
-    };
-    const quickSettingsContent = canQuickEdit
-      ? renderQuickWidgetSettings(widgetType, widgetProps, updateWidgetProps)
-      : null;
-    // A widget with no title, subtitle, mark, card style, or scope link needs
-    // no wrapper unless quick edit controls are active.
-    if (
-      !effectiveTitle &&
-      !subtitle &&
-      !mark &&
-      !cardStyle?.backgroundColor &&
-      !cardStyle?.borderless &&
-      !canQuickEdit &&
-      !isScopeSource &&
-      !isHighlighted
-    ) {
-      return widget;
-    }
-    const showTitleRow = Boolean(
-      effectiveTitle || (mark && mark !== 'removed'),
-    );
-    const quickActionsEl =
-      canQuickEdit && !isEditingTitle ? (
-        <QuickActions $floating={!showTitleRow}>
-          <Popover
-            trigger="click"
-            placement="bottomRight"
-            content={
-              <StylePopoverBody
-                onPointerDown={e => e.stopPropagation()}
-                data-test="canvas-widget-style-popover"
-              >
-                <PopoverSectionTitle>{t('Card style')}</PopoverSectionTitle>
-                <StyleRow>
-                  <span>{t('Hide title')}</span>
-                  <Switch
-                    size="small"
-                    checked={Boolean(cardStyle?.hideTitle)}
-                    onChange={checked =>
-                      updateCardStyle({ hideTitle: checked })
-                    }
-                  />
-                </StyleRow>
-                <StyleRow>
-                  <span>{t('Borderless')}</span>
-                  <Switch
-                    size="small"
-                    checked={Boolean(cardStyle?.borderless)}
-                    onChange={checked =>
-                      updateCardStyle({ borderless: checked })
-                    }
-                  />
-                </StyleRow>
-                <StyleRow>
-                  <span>{t('Title align')}</span>
-                  <SwatchRow>
-                    {(['left', 'center', 'right'] as const).map(align => (
-                      <Button
-                        key={align}
-                        size="small"
-                        type={titleAlign === align ? 'primary' : 'default'}
-                        onClick={() => updateCardStyle({ titleAlign: align })}
-                      >
-                        {align[0].toUpperCase()}
-                      </Button>
-                    ))}
-                  </SwatchRow>
-                </StyleRow>
-                <StyleRow>
-                  <span>{t('Tint')}</span>
-                  <SwatchRow>
-                    {CARD_BG_PRESETS.map(preset => (
-                      <SwatchButton
-                        key={preset.label}
-                        type="button"
-                        aria-label={preset.label}
-                        $color={preset.value}
-                        $active={cardStyle?.backgroundColor === preset.value}
-                        onClick={() =>
-                          updateCardStyle({
-                            backgroundColor: preset.value,
-                          })
-                        }
-                      />
-                    ))}
-                  </SwatchRow>
-                </StyleRow>
-                <Input
-                  size="small"
-                  placeholder={t('Subtitle (Enter to save)')}
-                  defaultValue={cardStyle?.subtitle ?? ''}
-                  onPressEnter={e =>
-                    updateCardStyle({
-                      subtitle: (e.target as HTMLInputElement).value.trim(),
-                    })
-                  }
-                  onBlur={e => {
-                    const nextSub = e.target.value.trim();
-                    if (nextSub !== (cardStyle?.subtitle ?? '')) {
-                      updateCardStyle({ subtitle: nextSub });
-                    }
-                  }}
-                />
-              </StylePopoverBody>
-            }
-          >
-            <Tooltip title={t('Customize card')}>
-              <Button
-                type="text"
-                size="small"
-                icon={<Icons.BgColorsOutlined iconSize="s" />}
-                aria-label={t('Customize card')}
-                data-test="canvas-widget-style-btn"
-                onPointerDown={e => e.stopPropagation()}
-              />
-            </Tooltip>
-          </Popover>
-          {quickSettingsContent && (
-            <Popover
-              trigger="click"
-              placement="bottomRight"
-              content={quickSettingsContent}
-            >
-              <Tooltip title={t('Widget settings')}>
-                <Button
-                  type="text"
-                  size="small"
-                  icon={<Icons.SettingOutlined iconSize="s" />}
-                  aria-label={t('Widget settings')}
-                  data-test="canvas-widget-props-btn"
-                  onPointerDown={e => e.stopPropagation()}
-                />
-              </Tooltip>
-            </Popover>
-          )}
-        </QuickActions>
-      ) : null;
-    const scopeBadgeEl = isScopeSource ? (
-      <Tooltip
-        title={
-          <div>
-            <div>{t('Affects %s widget(s):', sourceTargets?.length ?? 0)}</div>
-            {(sourceTargets ?? []).map(targetId => (
-              <div key={targetId}>
-                {`• ${titles[targetId] || widgetTypes[targetId] || targetId}`}
-              </div>
-            ))}
-          </div>
-        }
-      >
-        <ScopeBadge
-          $floating={!showTitleRow}
-          $editable={editable}
-          data-test="canvas-scope-source-icon"
-          onMouseEnter={() => setHoveredSourceId(nodeId)}
-          onMouseLeave={() =>
-            setHoveredSourceId(prev => (prev === nodeId ? null : prev))
-          }
-        >
-          <Icons.FilterOutlined iconSize="s" />
-        </ScopeBadge>
-      </Tooltip>
-    ) : null;
     return (
-      <Titled
-        className="canvas-titled-card"
-        $mark={mark}
-        $bg={cardStyle?.backgroundColor}
-        $borderless={cardStyle?.borderless}
-        $highlighted={isHighlighted}
+      <Card
+        $mark={mark === 'new' || mark === 'edited' ? mark : undefined}
         data-test="canvas-widget-card"
-        data-borderless={cardStyle?.borderless ? 'true' : undefined}
-        data-scope-highlighted={isHighlighted ? 'true' : undefined}
+        data-change={mark}
       >
-        {showTitleRow ? (
-          <TitleRow
-            $align={titleAlign}
-            $editable={editable}
-            data-test="canvas-widget-title-row"
-          >
-            {isEditingTitle ? (
-              <Input
-                size="small"
-                autoFocus
-                value={draftTitle}
-                data-test="canvas-widget-title-input"
-                onPointerDown={e => e.stopPropagation()}
-                onChange={e => setDraftTitle(e.target.value)}
-                onPressEnter={commitTitle}
-                onBlur={commitTitle}
-                onKeyDown={e => {
-                  if (e.key === 'Escape') {
-                    setEditingTitleNode(null);
-                  }
-                }}
-              />
-            ) : (
-              effectiveTitle && (
-                <WidgetTitle
-                  title={effectiveTitle}
-                  data-test="canvas-widget-title"
-                  onDoubleClick={() => {
-                    if (!canQuickEdit) return;
-                    setDraftTitle(effectiveTitle);
-                    setEditingTitleNode(nodeId);
-                  }}
-                >
-                  {effectiveTitle}
-                </WidgetTitle>
-              )
-            )}
-            {quickActionsEl}
-            {scopeBadgeEl}
-            {mark && mark !== 'removed' && (
-              <Mark color={MARKS[mark].color} data-test="canvas-widget-mark">
-                {MARKS[mark].label()}
-              </Mark>
-            )}
+        {title && !SELF_TITLED.has(widgetType) && (
+          <TitleRow $align={display.titleAlign ?? 'left'}>
+            <WidgetTitle title={title} data-test="canvas-widget-title">
+              {title}
+            </WidgetTitle>
           </TitleRow>
-        ) : (
-          <>
-            {quickActionsEl}
-            {scopeBadgeEl}
-          </>
         )}
-        {subtitle && (
-          <WidgetSubtitle
-            $align={titleAlign}
-            $editable={editable}
-            title={subtitle}
-            data-test="canvas-widget-subtitle"
-          >
-            {subtitle}
-          </WidgetSubtitle>
-        )}
-        <TitledBody>{widget}</TitledBody>
-      </Titled>
+        <CardBody data-test="canvas-widget-body">{widget}</CardBody>
+      </Card>
     );
   }
 
@@ -1299,27 +587,9 @@ export default function CanvasGrid({
           its container is a conversation between two of them. */}
       <CanvasDragProvider>
         <CanvasVersionContext.Provider value={versionUuid}>
-          <CanvasFilterValuesContext.Provider value={values.filter}>
-            <CanvasActiveTabContext.Provider value={onTabChange}>
-              <div
-                data-test="canvas-grid"
-                data-width-mode={widthMode ?? 'responsive'}
-                style={
-                  widthMode === 'fixed'
-                    ? { maxWidth: `${fixedWidth ?? 1280}px`, margin: '0 auto' }
-                    : undefined
-                }
-              >
-                {renderGrid(
-                  ROOT_NODE_ID,
-                  orderOf(ROOT_NODE_ID, definition.root.children),
-                  columns,
-                  renderNode,
-                  0,
-                )}
-              </div>
-            </CanvasActiveTabContext.Provider>
-          </CanvasFilterValuesContext.Provider>
+          <GridRoot data-test="canvas-grid">
+            {renderGrid(ROOT_NODE_ID, rootChildren, columns, renderNode, 0)}
+          </GridRoot>
         </CanvasVersionContext.Provider>
       </CanvasDragProvider>
     </CanvasDraftContext.Provider>

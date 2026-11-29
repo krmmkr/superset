@@ -16,14 +16,15 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { useState } from 'react';
-import fetchMock from 'fetch-mock';
-import { fireEvent, render, screen } from 'spec/helpers/testing-library';
-import ActiveFiltersBar from './ActiveFiltersBar';
-import CanvasGrid, { emptyScopeValues, ScopeValues } from './CanvasGrid';
-import { MetricTileRenderer } from './dataRenderers';
+import { render as baseRender, screen } from 'spec/helpers/testing-library';
+import CanvasGrid, { emptyScopeValues } from './CanvasGrid';
 import { registerBuiltinRenderers } from './builtinRenderers';
 import { CanvasDefinitionResult } from './types';
+import type { CanvasLayout } from './useCanvasLayout';
+
+// A container renders the grid, which reports gestures through redux.
+const render: typeof baseRender = (ui, options) =>
+  baseRender(ui, { useRedux: true, ...options });
 
 const inline = (
   widgetType: string,
@@ -95,9 +96,11 @@ test('renders core containers and markdown without extensions', async () => {
         filterScopes: {},
         crossFilterScopes: {},
         customizationScopes: {},
+        eventScopes: {},
         remove: jest.fn(),
         removed: new Set<string>(),
         dismissError: jest.fn(),
+        adopt: jest.fn(),
       }}
       editable={false}
     />,
@@ -115,356 +118,152 @@ test('renders core containers and markdown without extensions', async () => {
   // from the grid rather than carrying its own is what stops the two
   // drifting -- a fixed margin plus a heading's line box came to more than
   // the row kept for it, and every titled group clipped by the difference.
-  const style = getComputedStyle(screen.getByText('Key numbers'));
+  const style = getComputedStyle(
+    screen.getByRole('heading', { name: 'Key numbers' }),
+  );
 
   expect(style.height).toContain('var(--canvas-chrome-rows');
   expect(style.marginTop).toBe('0px');
 });
 
-test('renders callout, header, and filter.date_range widgets', () => {
-  registerBuiltinRenderers();
-  const onValueChange = jest.fn();
-  const extraResult: CanvasDefinitionResult = {
+const layoutOf = (canvasResult: CanvasDefinitionResult): CanvasLayout => ({
+  placements: canvasResult.placements,
+  layouts: canvasResult.layouts,
+  childOrder: canvasResult.childOrder,
+  layoutConstraints: canvasResult.layoutConstraints,
+  revision: canvasResult.revision,
+  saving: false,
+  place: jest.fn(),
+  move: jest.fn(),
+  swap: jest.fn(),
+  filterScopes: {},
+  crossFilterScopes: {},
+  customizationScopes: {},
+  eventScopes: {},
+  remove: jest.fn(),
+  removed: new Set<string>(),
+  dismissError: jest.fn(),
+  adopt: jest.fn(),
+});
+
+/**
+ * A titled group whose last row is filled, with a widget right after it, on a
+ * grid of 24px rows and 8px gaps rather than the default 40 and 16. Placed
+ * explicitly, with layouts that match, so fitting them changes nothing.
+ */
+const titledGroup = (title: string): CanvasDefinitionResult => {
+  const placements = {
+    kpis: { col: 1, row: 1, colSpan: 24, rowSpan: 3 },
+    revenue: { col: 1, row: 1, colSpan: 12, rowSpan: 1 },
+    margin: { col: 1, row: 2, colSpan: 12, rowSpan: 1 },
+    after: { col: 1, row: 4, colSpan: 24, rowSpan: 1 },
+  };
+  return {
     ...result,
     definition: {
       ...result.definition,
       root: {
-        layout: { columns: 24, gap: 16, rowUnit: 40 },
-        children: ['banner', 'notice', 'dateFilter'],
+        layout: { columns: 24, gap: 8, rowUnit: 24 },
+        children: ['kpis', 'after'],
       },
       nodes: {
-        banner: inline('header', {
-          title: 'Sales Overview',
-          subtitle: 'Updated daily',
-          level: 2,
-        }),
-        notice: inline('callout', {
-          variant: 'warning',
-          title: 'Data note',
-          message: 'Excludes refunded orders.',
-        }),
-        dateFilter: inline('filter.date_range', {
-          datasetId: 13,
-          column: 'order_date',
-          label: 'Order Date',
-          defaultRange: 'Last 30 days',
-        }),
+        kpis: inline('group', { title }, ['revenue', 'margin']),
+        revenue: inline('markdown', { content: 'Revenue' }),
+        margin: inline('markdown', { content: 'Margin' }),
+        after: inline('markdown', { content: 'After' }),
       },
     },
-    childOrder: { root: ['banner', 'notice', 'dateFilter'] },
+    placements,
+    layouts: placements,
+    childOrder: { root: ['kpis', 'after'], kpis: ['revenue', 'margin'] },
     widgetTypes: {
-      banner: 'header',
-      notice: 'callout',
-      dateFilter: 'filter.date_range',
+      kpis: 'group',
+      revenue: 'markdown',
+      margin: 'markdown',
+      after: 'markdown',
     },
-    gridColumns: {},
+    gridColumns: { kpis: 24 },
+    chromeRows: { kpis: 1 },
   };
+};
 
-  render(
+const renderCanvas = (canvasResult: CanvasDefinitionResult) => {
+  registerBuiltinRenderers();
+  return render(
     <CanvasGrid
       canvasId={1}
-      result={extraResult}
+      result={canvasResult}
       values={emptyScopeValues()}
-      onValueChange={onValueChange}
-      layout={{
-        placements: extraResult.placements,
-        layouts: extraResult.layouts,
-        childOrder: extraResult.childOrder,
-        layoutConstraints: extraResult.layoutConstraints,
-        revision: extraResult.revision,
-        saving: false,
-        place: jest.fn(),
-        move: jest.fn(),
-        swap: jest.fn(),
-        filterScopes: {},
-        crossFilterScopes: {},
-        customizationScopes: {},
-        remove: jest.fn(),
-        removed: new Set<string>(),
-        dismissError: jest.fn(),
-      }}
-      editable={false}
+      onValueChange={jest.fn()}
+      layout={layoutOf(canvasResult)}
+      editable
     />,
   );
+};
 
-  expect(screen.getByText('Sales Overview')).toBeInTheDocument();
-  expect(screen.getByText('Updated daily')).toBeInTheDocument();
-  expect(screen.getByText('Data note')).toBeInTheDocument();
-  expect(screen.getByText('Excludes refunded orders.')).toBeInTheDocument();
-  expect(screen.getByText('Order Date')).toBeInTheDocument();
-  expect(screen.getByPlaceholderText('Start date')).toBeInTheDocument();
-  expect(screen.getByPlaceholderText('End date')).toBeInTheDocument();
-  expect(onValueChange).toHaveBeenCalledWith('filter', 'dateFilter', {
-    datasetId: 13,
-    column: 'order_date',
-    op: 'TEMPORAL_RANGE',
-    timeRange: 'Last 30 days',
-  });
-});
-
-test('renders filter.select in checkbox and radio display modes', () => {
-  registerBuiltinRenderers();
-  const onValueChange = jest.fn();
-  const filterModesResult: CanvasDefinitionResult = {
-    ...result,
-    definition: {
-      ...result.definition,
-      root: {
-        layout: { columns: 24, gap: 16, rowUnit: 40 },
-        children: ['dealCheckboxes', 'territoryRadios'],
-      },
-      nodes: {
-        dealCheckboxes: inline('filter.select', {
-          datasetId: 13,
-          column: 'deal_size',
-          label: 'Deal Size',
-          displayMode: 'checkbox',
-          options: ['Small', 'Medium', 'Large'],
-        }),
-        territoryRadios: inline('filter.select', {
-          datasetId: 13,
-          column: 'territory',
-          label: 'Territory',
-          displayMode: 'radio',
-          options: ['NA', 'EMEA'],
-        }),
-      },
-    },
-    childOrder: { root: ['dealCheckboxes', 'territoryRadios'] },
-    widgetTypes: {
-      dealCheckboxes: 'filter.select',
-      territoryRadios: 'filter.select',
-    },
-    gridColumns: {},
-  };
-
-  render(
-    <CanvasGrid
-      canvasId={1}
-      result={filterModesResult}
-      values={emptyScopeValues()}
-      onValueChange={onValueChange}
-      layout={{
-        placements: filterModesResult.placements,
-        layouts: filterModesResult.layouts,
-        childOrder: filterModesResult.childOrder,
-        layoutConstraints: filterModesResult.layoutConstraints,
-        revision: filterModesResult.revision,
-        saving: false,
-        place: jest.fn(),
-        move: jest.fn(),
-        swap: jest.fn(),
-        filterScopes: {},
-        crossFilterScopes: {},
-        customizationScopes: {},
-        remove: jest.fn(),
-        removed: new Set<string>(),
-        dismissError: jest.fn(),
-      }}
-      editable={false}
-    />,
+test('a titled group holds its last row under its title, at any grid metrics', () => {
+  // The title takes the one row the server keeps for the group's chrome --
+  // one row of this grid, 24 + 8 -- and the group's grid gets the rest. The
+  // group clips, so a title taller than that row would cut its last row off.
+  const { container } = renderCanvas(titledGroup('Key numbers'));
+  const node = (nodeId: string) =>
+    container.querySelector(`[data-node-id="${nodeId}"]`) as HTMLElement;
+  const rowOf = (nodeId: string) => getComputedStyle(node(nodeId)).gridRow;
+  const heading = screen.getByRole('heading', { name: 'Key numbers' });
+  const [rootGrid, groupGrid] = Array.from(
+    container.querySelectorAll<HTMLElement>(
+      '[data-test="canvas-grid-surface"]',
+    ),
   );
 
-  expect(screen.getByRole('checkbox', { name: 'Small' })).toBeInTheDocument();
-  expect(screen.getByRole('checkbox', { name: 'Medium' })).toBeInTheDocument();
-  expect(screen.getByRole('radio', { name: 'NA' })).toBeInTheDocument();
-  expect(screen.getByRole('radio', { name: 'EMEA' })).toBeInTheDocument();
-});
+  // Two rows of content plus the title's row, and nothing grown to fit.
+  expect(rowOf('kpis')).toBe('1/span 3');
+  expect(rowOf('margin')).toBe('2/span 1');
+  // The widget after the group starts where the group ends.
+  expect(rowOf('after')).toBe('4/span 1');
+  expect(node('kpis')).not.toContainElement(node('after'));
 
-test('clearing a filter in ActiveFiltersBar resets the filter widget selection', () => {
-  registerBuiltinRenderers();
-  const filterResult: CanvasDefinitionResult = {
-    ...result,
-    definition: {
-      ...result.definition,
-      root: {
-        layout: { columns: 24, gap: 16, rowUnit: 40 },
-        children: ['dealCheckboxes'],
-      },
-      nodes: {
-        dealCheckboxes: inline('filter.select', {
-          datasetId: 13,
-          column: 'deal_size',
-          label: 'Deal Size',
-          displayMode: 'checkbox',
-          options: ['Small', 'Medium'],
-        }),
-      },
-    },
-    childOrder: { root: ['dealCheckboxes'] },
-    widgetTypes: { dealCheckboxes: 'filter.select' },
-    gridColumns: {},
-  };
-
-  function Harness() {
-    const [values, setValues] = useState<ScopeValues>(emptyScopeValues);
-    const onValueChange = (
-      kind: 'filter' | 'crossFilter' | 'customization',
-      nodeId: string,
-      val: unknown,
-    ) =>
-      setValues(prev => {
-        const nextKind = { ...prev[kind] };
-        if (val === undefined || val === null) {
-          delete nextKind[nodeId];
-        } else {
-          nextKind[nodeId] = val;
-        }
-        return { ...prev, [kind]: nextKind };
-      });
-    return (
-      <>
-        <ActiveFiltersBar
-          values={values}
-          onClear={(kind, nodeId) => onValueChange(kind, nodeId, undefined)}
-          onClearAll={() => setValues(emptyScopeValues())}
-        />
-        <CanvasGrid
-          canvasId={1}
-          result={filterResult}
-          values={values}
-          onValueChange={onValueChange}
-          layout={{
-            placements: filterResult.placements,
-            layouts: filterResult.layouts,
-            childOrder: filterResult.childOrder,
-            layoutConstraints: filterResult.layoutConstraints,
-            revision: filterResult.revision,
-            saving: false,
-            place: jest.fn(),
-            move: jest.fn(),
-            swap: jest.fn(),
-            filterScopes: {},
-            crossFilterScopes: {},
-            customizationScopes: {},
-            remove: jest.fn(),
-            removed: new Set<string>(),
-            dismissError: jest.fn(),
-          }}
-          editable={false}
-        />
-      </>
-    );
-  }
-
-  render(<Harness />);
-  const smallCheckbox = screen.getByRole('checkbox', { name: 'Small' });
-  fireEvent.click(smallCheckbox);
-  expect(smallCheckbox).toBeChecked();
-  expect(screen.getByText('deal_size: Small')).toBeInTheDocument();
-
-  fireEvent.click(screen.getByRole('button', { name: 'Clear all' }));
-  expect(smallCheckbox).not.toBeChecked();
-  expect(screen.queryByText('deal_size: Small')).not.toBeInTheDocument();
-});
-
-test('MetricTileRenderer prefers configured metric over numeric dimensions and computes delta', async () => {
-  fetchMock.post('glob:*/api/v1/canvas/2/placement/kpi1/data', {
-    result: {
-      datasets: [
-        {
-          name: 'main',
-          row_count: 2,
-          inline_data: [
-            { year: 2005, 'Total Sales': 1500 },
-            { year: 2004, 'Total Sales': 1000 },
-          ],
-          query:
-            'SELECT year, SUM(sales) AS "Total Sales" FROM sales GROUP BY year',
-          language: 'sql',
-        },
-      ],
-    },
-  });
-
-  render(
-    <MetricTileRenderer
-      canvasId={2}
-      nodeId="kpi1"
-      widgetType="metric-tile"
-      props={{
-        label: 'Total Sales',
-        prefix: '$',
-        decimals: 0,
-        showDelta: true,
-        comparisonLabel: 'vs prior year',
-        dataBinding: {
-          datasetId: 13,
-          metrics: [{ label: 'Total Sales' }],
-          dimensions: ['year'],
-        },
-      }}
-      filters={[]}
-      events={[]}
-      refreshKey={0}
-      setFilterValue={jest.fn()}
-      setCrossFilterValue={jest.fn()}
-      emitEvent={jest.fn()}
-      childNodes={[]}
-      renderGrid={jest.fn()}
-    />,
-    { useRedux: true, useRouter: true },
+  // The title's height is the grid's row, read from the grid.
+  expect(getComputedStyle(heading).height).toContain(
+    'var(--canvas-chrome-rows',
   );
-
-  expect(await screen.findByText('$1,500')).toBeInTheDocument();
-  expect(screen.getByText('+50.0%')).toBeInTheDocument();
-  expect(screen.getByText('vs prior year')).toBeInTheDocument();
-  fetchMock.removeRoutes();
+  expect(
+    getComputedStyle(rootGrid).getPropertyValue('--canvas-chrome-rows'),
+  ).toBe('32px');
+  expect(getComputedStyle(heading).marginTop).toBe('0px');
+  // The group's grid takes what the title leaves, and the group clips it.
+  expect(heading.nextElementSibling).toBe(groupGrid);
+  expect(getComputedStyle(groupGrid).flex).toBe('1 1 auto');
+  expect(
+    getComputedStyle(
+      node('kpis').querySelector('.canvas-content') as HTMLElement,
+    ).overflow,
+  ).toBe('clip');
 });
 
-test('MetricTileRenderer applies crossFilters to its data query', async () => {
-  fetchMock.clearHistory();
-  fetchMock.post('glob:*/api/v1/canvas/2/placement/kpi1/data', {
-    result: {
-      datasets: [
-        {
-          name: 'main',
-          row_count: 1,
-          inline_data: [{ 'Total Sales': 420 }],
-          query: 'SELECT SUM(sales) FROM tbl WHERE region IN ("EMEA")',
-          language: 'sql',
-        },
-      ],
-    },
-  });
+test('a long group title is cut short inside its strip rather than overflowing it', () => {
+  const title = 'Quarterly revenue by region and product line '.repeat(6);
+  renderCanvas(titledGroup(title));
+  const heading = screen.getByRole('heading', { name: title.trim() });
+  const text = heading.firstElementChild as HTMLElement;
 
-  render(
-    <MetricTileRenderer
-      canvasId={2}
-      nodeId="kpi1"
-      widgetType="metric-tile"
-      props={{
-        label: 'Total Sales',
-        prefix: '$',
-        decimals: 0,
-        dataBinding: {
-          datasetId: 13,
-          metrics: [{ label: 'Total Sales' }],
-        },
-      }}
-      filters={[]}
-      crossFilters={[
-        {
-          sourceId: 'c1',
-          value: { datasetId: 13, column: 'region', values: ['EMEA'] },
-        },
-      ]}
-      events={[]}
-      refreshKey={0}
-      setFilterValue={jest.fn()}
-      setCrossFilterValue={jest.fn()}
-      emitEvent={jest.fn()}
-      childNodes={[]}
-      renderGrid={jest.fn()}
-    />,
-    { useRedux: true, useRouter: true },
-  );
+  // The heading lays out its contents as a row, which text-overflow does not
+  // apply to, so the text inside it is what gets cut.
+  expect(text).toBeInstanceOf(HTMLSpanElement);
+  expect(text).toHaveTextContent(title.trim());
+  const textStyle = getComputedStyle(text);
+  expect(text).toHaveAttribute('title', title);
+  expect(textStyle.overflow).toBe('hidden');
+  expect(textStyle.textOverflow).toBe('ellipsis');
+  expect(textStyle.whiteSpace).toBe('nowrap');
+  expect(textStyle.minWidth).toBe('0');
 
-  expect(await screen.findByText('$420')).toBeInTheDocument();
-  const [call] = fetchMock.callHistory.calls();
-  const body = JSON.parse(String(call.options.body));
-  expect(body.runtime_filters).toEqual([
-    { datasetId: 13, column: 'region', values: ['EMEA'] },
-  ]);
-  fetchMock.removeRoutes();
+  const headingStyle = getComputedStyle(heading);
+  // Never squeezed by the grid below it.
+  expect(headingStyle.flexShrink).toBe('0');
+  expect(headingStyle.minWidth).toBe('0');
+  // Above the frame a first-row child draws 2 units outside its box, line
+  // included, so neither the name nor the mark sits on it.
+  expect(headingStyle.paddingBottom).toBe('9px');
+  expect(headingStyle.height).toContain('var(--canvas-chrome-rows');
 });

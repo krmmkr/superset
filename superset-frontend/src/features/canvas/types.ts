@@ -84,13 +84,7 @@ export type CanvasNode = PersistedCanvasNode | InlineCanvasNode;
 export interface CanvasDefinition {
   version: number;
   root: {
-    layout: {
-      columns: number;
-      gap: number;
-      rowUnit: number;
-      widthMode?: 'responsive' | 'fixed';
-      fixedWidth?: number;
-    };
+    layout: { columns: number; gap: number; rowUnit: number };
     children: string[];
   };
   nodes: Record<string, CanvasNode>;
@@ -102,14 +96,6 @@ export interface CanvasDefinition {
   settings: CanvasSettings;
 }
 
-export interface CardStyle {
-  backgroundColor?: string;
-  borderless?: boolean;
-  hideTitle?: boolean;
-  titleAlign?: 'left' | 'center' | 'right';
-  subtitle?: string;
-}
-
 export interface CanvasSettings {
   refresh: { interval: number; stagger: number; exempt: string[] };
   colors: { scheme?: string; labelColors: Record<string, string> };
@@ -117,7 +103,6 @@ export interface CanvasSettings {
     showTimestamps: boolean;
     titleAlign?: 'left' | 'center' | 'right';
     hiddenTitles?: string[];
-    cardStyles?: Record<string, CardStyle>;
   };
   crossFilters: { enabled: boolean };
 }
@@ -126,6 +111,8 @@ export interface CanvasSettings {
 export interface CanvasDefinitionResult {
   version: number;
   revision: number;
+  /** The canvas a draft belongs to; only the draft route sets it. */
+  canvasId?: number;
   definition: CanvasDefinition;
   /** Filter node id -> node ids it drives. */
   filterScopes: Record<string, string[]>;
@@ -179,6 +166,16 @@ export interface CanvasDefinitionResult {
   canRedo?: boolean;
   /** What the draft holds, newest first, for the banner's list. */
   changes?: DraftChange[];
+  /**
+   * Whether the draft holds nothing at all, which is what decides whether
+   * there is anything to save.
+   *
+   * Not the same as an empty `changes` list: an operation with no node to
+   * name it after -- a canvas setting -- is a step that took effect and lists
+   * nothing, and a draft that only changed a setting must still be saveable.
+   * Undo takes a step back off, so undoing to the start sets this.
+   */
+  empty?: boolean;
 }
 
 /** One change in a draft, as the banner lists it. */
@@ -238,6 +235,14 @@ export interface ApplyOperationsResult {
   filterScopes: Record<string, string[]>;
   crossFilterScopes: Record<string, string[]>;
   customizationScopes: Record<string, string[]>;
+  eventScopes: Record<string, string[]>;
+  /**
+   * What the draft lists as changed and whether it holds anything, from a
+   * write against a draft. Absent on a write to a published canvas, which
+   * has no draft to summarise.
+   */
+  changes?: DraftChange[];
+  empty?: boolean;
 }
 
 /** A row of `GET /api/v1/canvas/`. */

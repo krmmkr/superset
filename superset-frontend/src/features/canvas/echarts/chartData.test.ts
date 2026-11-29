@@ -17,7 +17,12 @@
  * under the License.
  */
 import fetchMock from 'fetch-mock';
-import { fetchPlacementData, runtimeFilters } from './chartData';
+import { GenericDataType } from '@apache-superset/core/common';
+import {
+  fetchPlacementData,
+  runtimeFilters,
+  withTemporalValues,
+} from './chartData';
 
 test('sends the select filter values that have a selection', () => {
   expect(
@@ -25,27 +30,11 @@ test('sends the select filter values that have a selection', () => {
       {
         value: { datasetId: 13, column: 'country', values: ['USA', 'France'] },
       },
-      {
-        value: {
-          datasetId: 13,
-          column: 'order_date',
-          op: 'TEMPORAL_RANGE',
-          timeRange: 'Last 30 days',
-        },
-      },
       { value: { datasetId: 7, column: 'deal_size', values: [] } },
       { value: null },
       { value: 'not a select filter' },
     ]),
-  ).toEqual([
-    { datasetId: 13, column: 'country', values: ['USA', 'France'] },
-    {
-      datasetId: 13,
-      column: 'order_date',
-      op: 'TEMPORAL_RANGE',
-      timeRange: 'Last 30 days',
-    },
-  ]);
+  ).toEqual([{ datasetId: 13, column: 'country', values: ['USA', 'France'] }]);
 });
 
 test('reads the placement data route, with the draft token in a header', async () => {
@@ -73,6 +62,7 @@ test('reads the placement data route, with the draft token in a header', async (
 
   expect(data).toEqual({
     rows: [{ revenue: 3 }],
+    coltypes: {},
     query: 'SELECT 1',
     language: 'sql',
   });
@@ -86,18 +76,21 @@ test('reads the placement data route, with the draft token in a header', async (
   fetchMock.removeRoutes();
 });
 
-test('runtimeFilters flattens array cross-filter payloads (e.g. pivot cell)', () => {
+test('temporal columns read as dates, and nothing else changes', () => {
   expect(
-    runtimeFilters([
+    withTemporalValues(
+      [
+        { ds: Date.UTC(2024, 0, 31), at: Date.UTC(2024, 0, 31, 9, 30), n: 5 },
+        { ds: null, at: Date.UTC(2024, 1, 1), n: 6 },
+      ],
       {
-        value: [
-          { datasetId: 13, column: 'territory', values: ['NA'] },
-          { datasetId: 13, column: 'product_line', values: ['Classic Cars'] },
-        ],
+        ds: GenericDataType.Temporal,
+        at: GenericDataType.Temporal,
+        n: GenericDataType.Numeric,
       },
-    ]),
+    ),
   ).toEqual([
-    { datasetId: 13, column: 'territory', values: ['NA'] },
-    { datasetId: 13, column: 'product_line', values: ['Classic Cars'] },
+    { ds: '2024-01-31', at: '2024-01-31 09:30:00', n: 5 },
+    { ds: null, at: '2024-02-01', n: 6 },
   ]);
 });

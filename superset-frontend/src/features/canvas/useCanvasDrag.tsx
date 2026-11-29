@@ -149,6 +149,22 @@ export interface CanvasDrag {
   /** Where the live drag would land, when that is another grid. */
   landing?: Landing;
   setLanding: (landing?: Landing) => void;
+  /**
+   * Rows a container needs while a gesture inside it is running, by container
+   * node id.
+   *
+   * A container is grown to fit what it holds, but only once the write lands:
+   * the grown height is read from the stored layouts, which a gesture has not
+   * reached yet. So a widget resized inside a group pushed its siblings past
+   * the group's bottom edge, where -- a container not clipping mid-gesture --
+   * they were drawn over whatever came next, until the drop put it right.
+   *
+   * The grid holding the gesture is the only one that knows how much room it
+   * has come to need, and the grid that draws its container is a different
+   * one; this is how the first tells the second.
+   */
+  extents: Record<string, number>;
+  setExtent: (parentId: string, rows?: number) => void;
 }
 
 const NOT_DRAGGING: CanvasDrag = {
@@ -159,6 +175,8 @@ const NOT_DRAGGING: CanvasDrag = {
   dragging: false,
   gridAt: () => undefined,
   setLanding: () => {},
+  extents: {},
+  setExtent: () => {},
 };
 
 /** A grid's box relative to the root grid's corner, which does not reflow. */
@@ -185,7 +203,31 @@ export function CanvasDragProvider({ children }: { children: ReactNode }) {
   // A ref, not state: registering must not re-render every grid, and the
   // registry is only ever read during a gesture.
   const grids = useRef(new Map<string, RegisteredGrid>());
-  const [landing, setLanding] = useState<Landing>();
+  const [landing, setLandingState] = useState<Landing>();
+  // Set on every pointer move; a new object for the same spot would
+  // re-render every grid on the canvas for nothing.
+  const setLanding = useCallback((next?: Landing) => {
+    setLandingState(previous =>
+      previous === next ||
+      (previous && next && JSON.stringify(previous) === JSON.stringify(next))
+        ? previous
+        : next,
+    );
+  }, []);
+  const [extents, setExtents] = useState<Record<string, number>>({});
+
+  const setExtent = useCallback((parentId: string, rows?: number) => {
+    setExtents(current => {
+      if (current[parentId] === rows) return current;
+      if (rows === undefined) {
+        if (!(parentId in current)) return current;
+        const rest = { ...current };
+        delete rest[parentId];
+        return rest;
+      }
+      return { ...current, [parentId]: rows };
+    });
+  }, []);
 
   const register = useCallback((grid: RegisteredGrid) => {
     grids.current.set(grid.parentId, grid);
@@ -261,9 +303,17 @@ export function CanvasDragProvider({ children }: { children: ReactNode }) {
         }
         return false;
       };
+      // Also by the DOM: a tab's grid has no grid item of its own, so the
+      // walk above stops at the tab and misses the Tabs node holding it.
+      const within = (element: HTMLElement): boolean => {
+        for (let el = element.parentElement; el; el = el.parentElement) {
+          if (el.dataset.nodeId === inside) return true;
+        }
+        return false;
+      };
       let found: GridHit | undefined;
       grids.current.forEach(grid => {
-        if (inside && nested(grid.parentId)) return;
+        if (inside && (nested(grid.parentId) || within(grid.element))) return;
         const pinnedGrid =
           snapshot && origin && snapshot.boxes.get(grid.parentId);
         const hit = pinnedGrid
@@ -307,8 +357,20 @@ export function CanvasDragProvider({ children }: { children: ReactNode }) {
       gridAt,
       landing,
       setLanding,
+      extents,
+      setExtent,
     }),
-    [register, freeze, arm, release, dragging, gridAt, landing],
+    [
+      register,
+      freeze,
+      arm,
+      release,
+      dragging,
+      gridAt,
+      landing,
+      extents,
+      setExtent,
+    ],
   );
   return (
     <CanvasDragContext.Provider value={value}>

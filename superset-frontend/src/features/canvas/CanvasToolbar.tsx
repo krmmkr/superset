@@ -46,8 +46,6 @@ export interface CanvasToolbarProps {
   actions: DraftActions;
   /** Whether a draft is being started. */
   starting?: boolean;
-  /** Opens the canvas-level custom CSS editor modal while editing. */
-  onOpenCss?: () => void;
 }
 
 /**
@@ -68,10 +66,13 @@ export default function CanvasToolbar({
   history,
   actions,
   starting = false,
-  onOpenCss,
 }: CanvasToolbarProps) {
   const editing = Boolean(draftToken);
-  const { chat: registeredChat } = useChat();
+  // `open` as well as the chat itself: the button exists to open the
+  // assistant, so there is nothing for it to do while the assistant is
+  // already there -- and a canvas that opens with the chat showing would
+  // otherwise carry a button that does nothing from the moment it loads.
+  const { chat: registeredChat, open: chatOpen } = useChat();
   // Either action ends the draft, so neither should run twice.
   const busy = actions.busy || history.busy || starting;
   // A step is held while a layout write is in flight: it replays the draft
@@ -124,18 +125,7 @@ export default function CanvasToolbar({
           />
         </Tooltip>
       )}
-      {editing && onOpenCss && (
-        <Button
-          buttonStyle="tertiary"
-          icon={<Icons.FormatPainterOutlined iconSize="m" />}
-          disabled={busy}
-          onClick={onOpenCss}
-          data-test="canvas-edit-css"
-        >
-          {t('Edit CSS')}
-        </Button>
-      )}
-      {registeredChat && (
+      {registeredChat && !chatOpen && (
         <Button
           buttonStyle="primary"
           icon={<Icons.ThunderboltOutlined iconSize="m" />}

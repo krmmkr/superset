@@ -104,9 +104,9 @@ def apply_canvas_draft_ops(
     token: str, revision: int, ops: DraftOpsInput
 ) -> CanvasDraftResponse:
     """Apply operations to a canvas draft, in order and atomically. Only the
-    draft changes; ``commit_canvas_draft`` publishes it. Send the last
-    ``draft_revision`` as ``revision``; the response carries the next one. On
-    ``DraftRevisionConflict``, reload the draft before writing again.
+    draft changes, until it is published at the user's explicit request. Send
+    the last ``draft_revision`` as ``revision``; the response carries the next
+    one. On ``DraftRevisionConflict``, reload the draft before writing again.
 
     On any error nothing changes, and the error names the operation and the
     path at fault. ``ValidationError`` leaves the draft unchanged.
@@ -126,9 +126,7 @@ def apply_canvas_draft_ops(
       on ``add``; ``rename`` changes it, on every canvas that places it.
     - ``scope: null`` on ``set_scope`` restores auto (the filter's nearest
       scoping container) and ``value: null`` on ``set_settings`` resets that
-      section. Call ``get_canvas_settings_schema`` to discover valid
-      ``set_settings`` keys and fields (including ``display.cardStyles``).
-      Both are required, so omitting one is an error, not a reset.
+      section. Both are required, so omitting one is an error, not a reset.
 
     A ``layout`` is ``{"col", "row", "colSpan", "rowSpan"}`` on a 1-based
     grid: ``col`` runs from 1 to the grid's columns (24 on the root;

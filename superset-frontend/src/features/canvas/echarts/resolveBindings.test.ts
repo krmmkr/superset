@@ -76,6 +76,31 @@ test('drops URL keys and forces rich-text tooltips', () => {
   expect(option.tooltip).toEqual({ trigger: 'item', renderMode: 'richText' });
 });
 
+type Tip = { renderMode?: string };
+
+test('tooltips render as rich text at every depth', () => {
+  const html = { formatter: '<a href="https://example.org">x</a>' };
+  const option = resolveOption(
+    {
+      baseOption: { tooltip: html, series: [{ type: 'bar', tooltip: html }] },
+      options: [{ tooltip: [html] }],
+      media: [{ query: { maxWidth: 500 }, option: { tooltip: html } }],
+    },
+    ctx,
+  ) as unknown as {
+    tooltip: unknown;
+    baseOption: { tooltip: Tip; series: { tooltip: Tip }[] };
+    options: { tooltip: Tip[] }[];
+    media: { option: { tooltip: Tip } }[];
+  };
+
+  expect(option.tooltip).toEqual({ renderMode: 'richText' });
+  expect(option.baseOption.tooltip.renderMode).toBe('richText');
+  expect(option.baseOption.series[0].tooltip.renderMode).toBe('richText');
+  expect(option.options[0].tooltip[0].renderMode).toBe('richText');
+  expect(option.media[0].option.tooltip.renderMode).toBe('richText');
+});
+
 test('drops URL keys from objects built from query rows', () => {
   const option = resolveOption(
     {
@@ -107,6 +132,9 @@ test('drops URL keys from objects built from query rows', () => {
 test('rejects function-only keys and unwrapped markers', () => {
   expect(() =>
     resolveOption({ tooltip: { valueFormatter: 'x' } }, ctx),
+  ).toThrow(/must be a function/);
+  expect(() =>
+    resolveOption({ series: [{ labelLayout: { hideOverlap: true } }] }, ctx),
   ).toThrow(/must be a function/);
   expect(() =>
     resolveOption({ data: { source: 'metric', alias: 'revenue' } }, ctx),
@@ -160,4 +188,81 @@ test('tuples yield one array per row', () => {
     ['Cars', 10],
     ['Ships', 4],
   ]);
+});
+
+test('a $template anywhere but a formatter is refused', () => {
+  // The data view's optionToContent returns HTML that ECharts injects as
+  // markup, so a template there would be stored XSS. Only the hooks whose
+  // string is drawn as text take one.
+  expect(() =>
+    resolveOption(
+      {
+        toolbox: {
+          feature: {
+            dataView: { optionToContent: { $template: '<img src=x>' } },
+          },
+        },
+      },
+      ctx,
+    ),
+  ).toThrow(/only accepted as a "formatter"/);
+  expect(() =>
+    resolveOption({ title: { text: { $template: '{{value}}' } } }, ctx),
+  ).toThrow(/only accepted as a "formatter"/);
+});
+
+test('a $template compiles to a formatter function, valueFormatter included', () => {
+  const option = resolveOption(
+    {
+      tooltip: {
+        formatter: { $template: '{{name}}: {{value}}' },
+        valueFormatter: { $template: "{{formatNumber value ',.0f'}}" },
+      },
+      xAxis: { axisLabel: { formatter: { $template: '{{value}} kg' } } },
+    },
+    ctx,
+  );
+  const tooltip = option.tooltip as {
+    formatter: (params: unknown) => string;
+    valueFormatter: (value: unknown) => string;
+    renderMode: string;
+  };
+  expect(tooltip.formatter({ name: 'Cars', value: 10 })).toBe('Cars: 10');
+  expect(tooltip.valueFormatter(1234)).toBe('1,234');
+  expect(tooltip.renderMode).toBe('richText');
+  const xAxis = option.xAxis as {
+    axisLabel: { formatter: (value: unknown) => string };
+  };
+  expect(xAxis.axisLabel.formatter(5)).toBe('5 kg');
+});
+
+test.each([
+  'function (p) { return "$" + p.value; }',
+  'async function format(p) { return p.value }',
+  '(p) => p.value',
+  'p => p.value',
+  "value => value + ' USD'",
+  'p => p',
+])('a JavaScript function string is refused, not drawn as text: %s', source => {
+  expect(() => resolveOption({ tooltip: { formatter: source } }, ctx)).toThrow(
+    /"formatter" is a JavaScript function.*\$template/,
+  );
+  expect(() =>
+    resolveOption({ series: [{ label: { formatter: source } }] }, ctx),
+  ).toThrow(/is a JavaScript function/);
+});
+
+test('ECharts template strings and ordinary text are not functions', () => {
+  const option = resolveOption(
+    {
+      tooltip: { formatter: '{b}: {c} USD' },
+      title: { text: '2023 => 2024 (forecast)', subtext: 'function (beta) x' },
+      legend: { data: ['Old => New (2024)'] },
+      series: [{ name: 'f => growth' }],
+    },
+    ctx,
+  );
+  expect((option.tooltip as { formatter: string }).formatter).toBe(
+    '{b}: {c} USD',
+  );
 });

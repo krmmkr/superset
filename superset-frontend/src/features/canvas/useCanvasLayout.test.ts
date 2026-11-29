@@ -16,10 +16,22 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { act, renderHook, waitFor } from '@testing-library/react';
+import {
+  act,
+  renderHook as baseRenderHook,
+  waitFor,
+} from '@testing-library/react';
+import { createWrapper } from 'spec/helpers/testing-library';
+
 import fetchMock from 'fetch-mock';
 import { useCanvasLayout } from './useCanvasLayout';
 import type { CanvasDefinitionResult, GridPlacement } from './types';
+
+// The hook reports each gesture through redux, so every case needs a store.
+// Shadowing `renderHook` keeps that out of the ~30 call sites below.
+const wrapper = createWrapper({ useRedux: true });
+const renderHook: typeof baseRenderHook = (callback, options) =>
+  baseRenderHook(callback, { wrapper, ...options });
 
 const endpoint = 'glob:*/api/v1/canvas/7/definition';
 
@@ -51,6 +63,11 @@ const resultAt = (
     filterScopes: { f: ['kpi'] },
     crossFilterScopes: {},
     customizationScopes: {},
+    eventScopes: { f: ['kpi'] },
+    // Enough of a canvas to settle a write against: the grid these nodes are
+    // on, and how wide it is.
+    definition: { root: { layout: { columns: 24 } } },
+    gridColumns: {},
     // Through `unknown`: a deliberately partial fixture, carrying only the
     // fields this hook reads.
   }) as unknown as CanvasDefinitionResult;
@@ -143,16 +160,222 @@ test('a failed write snaps back and explains itself', async () => {
   expect(result.current.error).toBeUndefined();
 });
 
-test('a conflicting write reloads the canvas and says so', async () => {
-  fetchMock.patch(endpoint, 409);
+test('a conflicting write reloads the canvas and reapplies the gesture', async () => {
+  fetchMock.patch(endpoint, 409, { repeat: 1 });
+  fetchMock.patch(endpoint, {
+    result: { revision: 5, ops: [], placements: { kpi: MOVED, trend: TREND } },
+  });
   const reload = jest.fn();
-  const { result } = renderHook(() => useCanvasLayout(7, resultAt(3), reload));
+  const { result, rerender } = renderHook(
+    ({ revision }: { revision: number }) =>
+      useCanvasLayout(7, resultAt(revision), reload),
+    { initialProps: { revision: 3 } },
+  );
 
   act(() => result.current.place('kpi', MOVED));
 
   await waitFor(() => expect(reload).toHaveBeenCalled());
-  expect(result.current.error).toContain('changed while you were editing');
+  expect(result.current.error).toBeUndefined();
+  // The refetch has the draft an agent moved on.
+  rerender({ revision: 4 });
+
+  await waitFor(() => expect(fetchMock.callHistory.calls()).toHaveLength(2));
+  const retried = fetchMock.callHistory.calls()[1];
+  expect(JSON.parse(retried.options.body as string)).toEqual({
+    base_revision: 4,
+    ops: [{ op: 'place', id: 'kpi', layout: MOVED }],
+  });
+  await waitFor(() => expect(result.current.placements.kpi).toEqual(MOVED));
+});
+
+test('a gesture made while a conflict refetches wins over the retry', async () => {
+  const LATER: GridPlacement = { col: 13, row: 1, colSpan: 6, rowSpan: 4 };
+  fetchMock.patch(endpoint, 409, { repeat: 1 });
+  fetchMock.patch(endpoint, {
+    result: { revision: 5, ops: [], placements: { kpi: LATER, trend: TREND } },
+  });
+  const reload = jest.fn();
+  const { result, rerender } = renderHook(
+    ({ revision }: { revision: number }) =>
+      useCanvasLayout(7, resultAt(revision), reload),
+    { initialProps: { revision: 3 } },
+  );
+
+  act(() => result.current.place('kpi', MOVED));
+  await waitFor(() => expect(reload).toHaveBeenCalled());
+  // Dropped again before the refetch is back: held until it is, rather than
+  // sent on the revision that conflicted.
+  act(() => result.current.place('kpi', LATER));
+  expect(fetchMock.callHistory.calls()).toHaveLength(1);
+
+  rerender({ revision: 4 });
+
+  await waitFor(() => expect(fetchMock.callHistory.calls()).toHaveLength(2));
+  expect(
+    JSON.parse(fetchMock.callHistory.calls()[1].options.body as string),
+  ).toEqual({
+    base_revision: 4,
+    ops: [{ op: 'place', id: 'kpi', layout: LATER }],
+  });
+  await waitFor(() => expect(result.current.saving).toBe(false));
+  expect(result.current.placements.kpi).toEqual(LATER);
+});
+
+test('a drop right after an undo holds when the undo is fetched', async () => {
+  fetchMock.patch(endpoint, new Promise(() => {}));
+  const { result, rerender } = renderHook(
+    ({ revision }: { revision: number }) =>
+      useCanvasLayout(7, resultAt(revision), jest.fn()),
+    { initialProps: { revision: 3 } },
+  );
+
+  // An undo stepped the canvas to revision 4 before any fetch saw it.
+  act(() => result.current.adopt(4));
+  act(() => result.current.place('kpi', MOVED));
+  rerender({ revision: 4 });
+
+  // The fetch is of the undo, not of this drop, which is still in flight.
+  expect(result.current.placements.kpi).toEqual(MOVED);
+});
+
+test('a conflict that repeats on the reapplied gesture says so', async () => {
+  fetchMock.patch(endpoint, 409);
+  const reload = jest.fn();
+  const { result, rerender } = renderHook(
+    ({ revision }: { revision: number }) =>
+      useCanvasLayout(7, resultAt(revision), reload),
+    { initialProps: { revision: 3 } },
+  );
+
+  act(() => result.current.place('kpi', MOVED));
+  await waitFor(() => expect(reload).toHaveBeenCalledTimes(1));
+  rerender({ revision: 4 });
+
+  await waitFor(() =>
+    expect(result.current.error).toContain('changed while you were editing'),
+  );
   expect(result.current.placements.kpi).toEqual(KPI);
+});
+
+test('a gesture whose widget the refetch no longer has is not reapplied', async () => {
+  fetchMock.patch(endpoint, 409);
+  const reload = jest.fn();
+  const { result, rerender } = renderHook(
+    ({ placements }: { placements: Record<string, GridPlacement> }) =>
+      useCanvasLayout(
+        7,
+        resultAt(placements.kpi ? 3 : 4, true, placements),
+        reload,
+      ),
+    { initialProps: { placements: { kpi: KPI, trend: TREND } } },
+  );
+
+  act(() => result.current.place('kpi', MOVED));
+  await waitFor(() => expect(reload).toHaveBeenCalled());
+  rerender({ placements: { trend: TREND } });
+
+  await waitFor(() =>
+    expect(result.current.error).toContain('changed while you were editing'),
+  );
+  expect(fetchMock.callHistory.calls()).toHaveLength(1);
+});
+
+test('saving stays set while a conflict waits on its refetch', async () => {
+  fetchMock.patch(endpoint, 409, { repeat: 1 });
+  fetchMock.patch(endpoint, {
+    result: { revision: 5, ops: [], placements: { kpi: MOVED, trend: TREND } },
+  });
+  const reload = jest.fn();
+  const { result, rerender } = renderHook(
+    ({ revision }: { revision: number }) =>
+      useCanvasLayout(7, resultAt(revision), reload),
+    { initialProps: { revision: 3 } },
+  );
+
+  act(() => result.current.place('kpi', MOVED));
+  await waitFor(() => expect(reload).toHaveBeenCalled());
+
+  // The gesture is unsent, so a publish now would drop it.
+  expect(result.current.saving).toBe(true);
+  rerender({ revision: 4 });
+
+  await waitFor(() => expect(result.current.saving).toBe(false));
+  expect(fetchMock.callHistory.calls()).toHaveLength(2);
+});
+
+test('a refetch that ends without moving the revision still replays the gesture', async () => {
+  fetchMock.patch(endpoint, 409, { repeat: 1 });
+  fetchMock.patch(endpoint, {
+    result: { revision: 4, ops: [], placements: { kpi: MOVED, trend: TREND } },
+  });
+  // The reload reports when it is done, as the definition hook's does.
+  const reload = jest.fn(() => Promise.resolve());
+  const { result } = renderHook(() => useCanvasLayout(7, resultAt(3), reload));
+
+  act(() => result.current.place('kpi', MOVED));
+
+  await waitFor(() => expect(fetchMock.callHistory.calls()).toHaveLength(2));
+  expect(
+    JSON.parse(fetchMock.callHistory.calls()[1].options.body as string),
+  ).toEqual({
+    base_revision: 3,
+    ops: [{ op: 'place', id: 'kpi', layout: MOVED }],
+  });
+  await waitFor(() => expect(result.current.saving).toBe(false));
+  expect(result.current.placements.kpi).toEqual(MOVED);
+});
+
+test('the undone notice survives a gesture queued behind the refetch', async () => {
+  fetchMock.patch(endpoint, 409, { repeat: 1 });
+  fetchMock.patch(endpoint, {
+    result: { revision: 5, ops: [], placements: { trend: SETTLED } },
+  });
+  const reload = jest.fn();
+  const { result, rerender } = renderHook(
+    ({ placements }: { placements: Record<string, GridPlacement> }) =>
+      useCanvasLayout(
+        7,
+        resultAt(placements.kpi ? 3 : 4, true, placements),
+        reload,
+      ),
+    { initialProps: { placements: { kpi: KPI, trend: TREND } } },
+  );
+
+  act(() => result.current.place('kpi', MOVED));
+  await waitFor(() => expect(reload).toHaveBeenCalled());
+  // Dropped while the refetch is out: held behind the retry.
+  act(() => result.current.place('trend', QUEUED));
+  // The refetch no longer has the widget the first gesture moved.
+  rerender({ placements: { trend: TREND } });
+
+  await waitFor(() => expect(fetchMock.callHistory.calls()).toHaveLength(2));
+  expect(
+    JSON.parse(fetchMock.callHistory.calls()[1].options.body as string),
+  ).toEqual({
+    base_revision: 4,
+    ops: [{ op: 'place', id: 'trend', layout: QUEUED }],
+  });
+  // Said once the replay went out, not wiped by it.
+  expect(result.current.error).toContain('changed while you were editing');
+});
+
+test('a rejected write names the placement its issue points at', async () => {
+  fetchMock.patch(endpoint, {
+    status: 422,
+    body: {
+      message: 'The operations produce an invalid definition',
+      errors: [{ path: '/nodes/kpi/layout', message: 'colSpan 30 exceeds' }],
+      operation: 0,
+    },
+  });
+  const { result } = renderHook(() =>
+    useCanvasLayout(7, resultAt(3), jest.fn()),
+  );
+
+  act(() => result.current.place('kpi', MOVED));
+
+  await waitFor(() => expect(result.current.error).toBe('colSpan 30 exceeds'));
+  expect(result.current.errorAt).toBe('kpi');
 });
 
 test('a refused write names permission as the reason', async () => {
@@ -368,6 +591,58 @@ test('a gesture queued behind a write is not undone by that write landing', asyn
   await waitFor(() => expect(result.current.revision).toBe(5));
   expect(result.current.placements.trend).toEqual(SETTLED);
   expect(result.current.placements.kpi).toEqual(MOVED);
+});
+
+test('a swap queued behind a write holds both widgets when that write lands', async () => {
+  let releaseFollowUp: () => void = () => {};
+  const followUp = new Promise<Response>(resolve => {
+    releaseFollowUp = () =>
+      resolve(
+        new Response(
+          JSON.stringify({
+            result: {
+              revision: 5,
+              ops: [],
+              placements: { kpi: TREND, trend: MOVED },
+            },
+          }),
+          { headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+  });
+  fetchMock
+    .patch(
+      endpoint,
+      {
+        result: {
+          revision: 4,
+          ops: [],
+          placements: { kpi: MOVED, trend: TREND },
+        },
+      },
+      { repeat: 1 },
+    )
+    .patch(endpoint, () => followUp);
+
+  const { result } = renderHook(() =>
+    useCanvasLayout(7, resultAt(3), jest.fn()),
+  );
+
+  act(() => {
+    result.current.place('kpi', MOVED);
+    // Queued behind the place: 'kpi' takes the trend's slot and 'trend'
+    // takes the one 'kpi' was dropped on.
+    result.current.swap('kpi', TREND, 'trend', MOVED);
+  });
+
+  await waitFor(() => expect(fetchMock.callHistory.calls()).toHaveLength(2));
+
+  // The first response has 'trend' at TREND; the partner must not snap back.
+  expect(result.current.placements.kpi).toEqual(TREND);
+  expect(result.current.placements.trend).toEqual(MOVED);
+
+  releaseFollowUp();
+  await waitFor(() => expect(result.current.revision).toBe(5));
 });
 
 test('with a draft open, the write goes to the draft and not the canvas', async () => {
@@ -810,6 +1085,7 @@ test('the scopes a write resolves arrive with it', async () => {
       filterScopes: { f: ['kpi', 'trend'] },
       crossFilterScopes: { trend: ['kpi'] },
       customizationScopes: {},
+      eventScopes: { f: ['kpi', 'trend'] },
     },
   });
   const { result } = renderHook(() =>
@@ -824,4 +1100,317 @@ test('the scopes a write resolves arrive with it', async () => {
     expect(result.current.filterScopes).toEqual({ f: ['kpi', 'trend'] }),
   );
   expect(result.current.crossFilterScopes).toEqual({ trend: ['kpi'] });
+  // Events too. They were the one kind left reading the fetched definition,
+  // so a widget dragged into a group went on listening to the group it came
+  // from -- the wiring that is hardest to notice is wrong, because nothing
+  // shows until something is published.
+  expect(result.current.eventScopes).toEqual({ f: ['kpi', 'trend'] });
+});
+
+test('what the draft holds arrives with the write, not with the next poll', async () => {
+  // The banner tags each widget with what was last done to it, and offers
+  // Save once the draft holds something. Both were read off the fetched
+  // definition, which does not catch up until the next poll -- five seconds
+  // by default. So a widget wore the tag of the change before this one for
+  // several seconds after being resized, and Save stayed dark for the same
+  // stretch after the first change of a session.
+  fetchMock.patch(endpoint, {
+    result: {
+      revision: 4,
+      ops: [],
+      placements: { kpi: MOVED, trend: TREND },
+      changes: [{ kind: 'resized', nodeId: 'kpi', by: 'user' }],
+      empty: false,
+    },
+  });
+  const { result } = renderHook(() =>
+    useCanvasLayout(7, resultAt(3), jest.fn()),
+  );
+
+  expect(result.current.changes).toBeUndefined();
+
+  act(() => result.current.place('kpi', MOVED));
+
+  await waitFor(() =>
+    expect(result.current.changes).toEqual([
+      { kind: 'resized', nodeId: 'kpi', by: 'user' },
+    ]),
+  );
+  expect(result.current.empty).toBe(false);
+});
+
+test('and gives way once a fetch has gone past it', async () => {
+  // The other half of the same staleness. A draft can move on without this
+  // client writing anything -- an undo reloads it, and the assistant edits
+  // the same draft -- so what the last write said has to stop being the
+  // answer as soon as the definition is further along than it.
+  fetchMock.patch(endpoint, {
+    result: {
+      revision: 4,
+      ops: [],
+      placements: { kpi: MOVED, trend: TREND },
+      changes: [{ kind: 'resized', nodeId: 'kpi', by: 'user' }],
+      empty: false,
+    },
+  });
+  const { result, rerender } = renderHook(
+    ({ fetched }: { fetched: CanvasDefinitionResult }) =>
+      useCanvasLayout(7, fetched, jest.fn()),
+    { initialProps: { fetched: resultAt(3) } },
+  );
+
+  act(() => result.current.place('kpi', MOVED));
+  await waitFor(() => expect(result.current.changes).toHaveLength(1));
+
+  // A later definition arrives, carrying a draft that has moved on.
+  rerender({
+    fetched: {
+      ...resultAt(6),
+      changes: [{ kind: 'removed', nodeId: 'trend', by: 'ai' }],
+      empty: false,
+    } as unknown as CanvasDefinitionResult,
+  });
+
+  expect(result.current.changes).toEqual([
+    { kind: 'removed', nodeId: 'trend', by: 'ai' },
+  ]);
+});
+
+test('a new draft does not open holding the last one', async () => {
+  // A draft counts its revisions from its own zero, so whatever the previous
+  // one reached is the greater number and would win every comparison. Left
+  // behind, a fresh draft opened showing the changes of the one before it,
+  // and Save lit up over a draft that held nothing.
+  fetchMock.patch('glob:*/api/v1/canvas/draft', {
+    result: {
+      revision: 11,
+      ops: [],
+      placements: { kpi: MOVED, trend: TREND },
+      changes: [{ kind: 'moved', nodeId: 'kpi', by: 'user' }],
+      empty: false,
+    },
+  });
+  const { result, rerender } = renderHook(
+    ({ token }: { token: string }) =>
+      useCanvasLayout(7, resultAt(10), jest.fn(), token),
+    { initialProps: { token: 'first-draft' } },
+  );
+
+  act(() => result.current.place('kpi', MOVED));
+  await waitFor(() => expect(result.current.changes).toHaveLength(1));
+
+  rerender({ token: 'second-draft' });
+
+  expect(result.current.changes).toBeUndefined();
+  expect(result.current.empty).toBeUndefined();
+});
+
+test('a widget carried to another grid belongs to it at once', () => {
+  // Where it goes is not in doubt -- the gesture named the container and the
+  // place in it, and `move` puts it exactly there. Waiting for the response
+  // left the widget a child of the grid it came from while already wearing
+  // the placement of the grid it was going to; those are in different column
+  // units, so for a round trip it was drawn somewhere neither grid had put
+  // it, and then jumped.
+  fetchMock.patch(endpoint, {
+    result: { revision: 4, ops: [], placements: {} },
+  });
+  const { result } = renderHook(() =>
+    useCanvasLayout(7, resultAt(3), jest.fn()),
+  );
+
+  expect(result.current.childOrder).toEqual({ root: ['trend', 'kpi'] });
+
+  act(() =>
+    result.current.move('kpi', 'g', 0, {
+      col: 1,
+      row: 1,
+      colSpan: 6,
+      rowSpan: 2,
+    }),
+  );
+
+  expect(result.current.childOrder).toEqual({ root: ['trend'], g: ['kpi'] });
+});
+
+test('a drop within one grid is ordered as its placements were settled', () => {
+  // The placements below are settled from a replay that reorders the drop,
+  // so the order has to follow: anything re-derived from it before the
+  // response lands would otherwise put the drop back in its old position.
+  fetchMock.patch(endpoint, {
+    result: { revision: 4, ops: [], placements: {} },
+  });
+  const { result } = renderHook(() =>
+    useCanvasLayout(7, resultAt(3), jest.fn()),
+  );
+
+  expect(result.current.childOrder).toEqual({ root: ['trend', 'kpi'] });
+
+  // Above 'trend', so ahead of it in reading order.
+  act(() => result.current.place('kpi', MOVED));
+
+  expect(result.current.childOrder).toEqual({ root: ['kpi', 'trend'] });
+});
+
+test('a drop that reorders nothing keeps the order as it was', () => {
+  fetchMock.patch(endpoint, {
+    result: { revision: 4, ops: [], placements: {} },
+  });
+  const { result } = renderHook(() =>
+    useCanvasLayout(7, resultAt(3), jest.fn()),
+  );
+
+  const before = result.current.childOrder;
+
+  // Below 'trend', where it already is in reading order.
+  act(() =>
+    result.current.place('kpi', { col: 1, row: 20, colSpan: 6, rowSpan: 4 }),
+  );
+
+  // The very same object, not an equal one: rebuilding it on a write that
+  // reorders nothing would hand every grid a fresh map to re-render for.
+  expect(result.current.childOrder).toBe(before);
+});
+
+test('a failed removal puts the widget back', async () => {
+  fetchMock.patch(endpoint, 422);
+  const { result } = renderHook(() =>
+    useCanvasLayout(7, resultAt(3), jest.fn()),
+  );
+
+  act(() => result.current.remove('kpi'));
+  expect(result.current.removed.has('kpi')).toBe(true);
+
+  await waitFor(() => expect(result.current.error).toBeDefined());
+  expect(result.current.removed.has('kpi')).toBe(false);
+});
+
+test('a removal undone before a fetch saw it gone shows the widget again', async () => {
+  fetchMock.patch(endpoint, {
+    result: { revision: 4, ops: [], placements: { trend: TREND } },
+  });
+  const { result, rerender } = renderHook(
+    ({ revision }: { revision: number }) =>
+      useCanvasLayout(7, resultAt(revision), jest.fn()),
+    { initialProps: { revision: 3 } },
+  );
+
+  act(() => result.current.remove('kpi'));
+  await waitFor(() => expect(fetchMock.callHistory.calls()).toHaveLength(1));
+  await waitFor(() => expect(result.current.saving).toBe(false));
+  expect(result.current.removed.has('kpi')).toBe(true);
+
+  // Undone: the next fetch is past the removal and still holds the widget.
+  rerender({ revision: 5 });
+
+  expect(result.current.removed.has('kpi')).toBe(false);
+});
+
+test('switching surface brings back a widget removed on the other one', async () => {
+  fetchMock.patch(endpoint, {
+    result: { revision: 4, ops: [], placements: { trend: TREND } },
+  });
+  const { result, rerender } = renderHook(
+    ({ token, revision }: { token?: string; revision: number }) =>
+      useCanvasLayout(7, resultAt(revision), jest.fn(), token),
+    { initialProps: { token: undefined as string | undefined, revision: 3 } },
+  );
+
+  act(() => result.current.remove('kpi'));
+  await waitFor(() => expect(result.current.saving).toBe(false));
+  expect(result.current.removed.has('kpi')).toBe(true);
+
+  // A draft counts from zero, so its revision never passes the one the
+  // removal was confirmed at: only the reset clears it.
+  rerender({ token: 'tok-123', revision: 0 });
+
+  expect(result.current.removed.has('kpi')).toBe(false);
+});
+
+test('a drop the settle pushes off its cell shows where it settled', () => {
+  fetchMock.patch(endpoint, new Promise(() => {}));
+  const { result } = renderHook(() =>
+    useCanvasLayout(7, resultAt(3), jest.fn()),
+  );
+
+  // Onto the lower half of 'trend', which orders it after 'trend' and so
+  // pushes it below rather than pushing 'trend' aside.
+  act(() =>
+    result.current.place('kpi', { col: 1, row: 10, colSpan: 6, rowSpan: 4 }),
+  );
+
+  expect(result.current.placements.trend).toEqual(TREND);
+  expect(result.current.placements.kpi).toEqual({
+    col: 1,
+    row: 13,
+    colSpan: 6,
+    rowSpan: 4,
+  });
+});
+
+test('a grid added after the first render is still settled locally', () => {
+  // Stable, so `write` keeps its identity across the refetch below and would
+  // read a stale definition if it closed over one.
+  const reload = jest.fn();
+  fetchMock.patch(endpoint, {
+    result: { revision: 5, ops: [], placements: {} },
+  });
+  const A: GridPlacement = { col: 1, row: 1, colSpan: 24, rowSpan: 2 };
+  const B: GridPlacement = { col: 1, row: 3, colSpan: 24, rowSpan: 2 };
+  const withGroup = {
+    ...resultAt(4),
+    placements: { kpi: KPI, trend: TREND, a: A, b: B },
+    layouts: { kpi: KPI, trend: TREND, a: A, b: B },
+    childOrder: { root: ['trend', 'kpi'], g: ['a', 'b'] },
+    gridColumns: { g: 24 },
+  } as CanvasDefinitionResult;
+  const { result, rerender } = renderHook(
+    ({ source }: { source: CanvasDefinitionResult }) =>
+      useCanvasLayout(7, source, reload),
+    { initialProps: { source: resultAt(3) } },
+  );
+
+  rerender({ source: withGroup });
+  // Dropped onto 'b', which is pushed down out of its way.
+  act(() => result.current.place('a', B));
+
+  expect(result.current.placements.b).toEqual({
+    col: 1,
+    row: 5,
+    colSpan: 24,
+    rowSpan: 2,
+  });
+});
+
+test('the widgets a drop pushes aside hold where they were pushed to', () => {
+  // The one that moved is sent as its own layout, so the server stores
+  // exactly that. The ones it shoves are the server's to place, and their new
+  // positions only arrive with the response -- so they snapped back to where
+  // they had started for a round trip, having just been watched moving aside
+  // under the pointer.
+  fetchMock.patch(endpoint, {
+    result: { revision: 4, ops: [], placements: {} },
+  });
+  const { result } = renderHook(() =>
+    useCanvasLayout(7, resultAt(3), jest.fn()),
+  );
+
+  expect(result.current.placements.trend).toEqual(TREND);
+
+  // 'kpi' is four rows at the top; dropped onto 'trend' it pushes it down.
+  act(() =>
+    result.current.place('kpi', { col: 1, row: 5, colSpan: 6, rowSpan: 4 }),
+  );
+
+  expect(result.current.placements.kpi).toEqual({
+    col: 1,
+    row: 5,
+    colSpan: 6,
+    rowSpan: 4,
+  });
+  expect(result.current.placements.trend).not.toEqual(TREND);
+  // Its stored layout is left alone, though: what gets written for a pushed
+  // widget is the server's to say, and an auto-placed one has no column of
+  // its own to be given one here.
+  expect(result.current.layouts.trend).toEqual(TREND);
 });

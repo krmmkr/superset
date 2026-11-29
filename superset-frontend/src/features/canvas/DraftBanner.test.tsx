@@ -16,7 +16,12 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { fireEvent, render, screen } from 'spec/helpers/testing-library';
+import {
+  fireEvent,
+  render,
+  screen,
+  within,
+} from 'spec/helpers/testing-library';
 import DraftBanner from './DraftBanner';
 import type { DraftChange } from './types';
 
@@ -51,7 +56,9 @@ test('the banner says who can see the changes', () => {
   renderBanner();
 
   expect(
-    screen.getByText('Draft. Only you can see these changes.'),
+    screen.getByText(
+      "You're editing. Only you can see changes until you save.",
+    ),
   ).toBeInTheDocument();
 });
 
@@ -149,6 +156,19 @@ test('discarding is held while a layout change is still saving', () => {
   expect(actions.discard).not.toHaveBeenCalled();
 });
 
+test('a step not yet on screen holds the next step and Save, but not Discard', () => {
+  // Both would name the revision on screen, which the step has moved past;
+  // a discard names none. Held here whatever the history offers.
+  renderBanner({
+    history: { ...history, canUndo: true, canRedo: true, settling: true },
+  });
+
+  expect(screen.getByRole('button', { name: 'Undo' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: 'Redo' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+  expect(screen.getByRole('button', { name: 'Discard' })).toBeEnabled();
+});
+
 test('the banner cannot be dismissed', () => {
   // It is what says a draft is open, and it carries the only two ways to
   // close one. Dismissing it would hide the state and both exits.
@@ -177,9 +197,96 @@ test('each kind of change is named and coloured in the list', () => {
   ['New', 'Edited', 'Moved', 'Resized', 'Removed'].forEach(word =>
     expect(listed).toHaveTextContent(word),
   );
-  // Five kinds, five colours, each used once.
-  const coloured = ['success', 'processing', 'gold', 'purple', 'error'].flatMap(
-    colour => [...listed.querySelectorAll(`.ant-tag-${colour}`)],
+  // Content changes and removals take a status colour; layout ones stay grey.
+  const coloured = ['success', 'processing', 'error'].flatMap(colour => [
+    ...listed.querySelectorAll(`.ant-tag-${colour}`),
+  ]);
+  expect(coloured).toHaveLength(3);
+});
+
+test('there is nothing to save until the draft holds something', () => {
+  // A draft opens empty, and undoing back to the start empties it again.
+  renderBanner({ empty: true });
+
+  expect(screen.getByTestId('canvas-draft-publish')).toBeDisabled();
+});
+
+test('and the button comes alive as soon as it does', () => {
+  renderBanner({ empty: false, changes });
+
+  expect(screen.getByTestId('canvas-draft-publish')).toBeEnabled();
+});
+
+test('a draft that lists no changes can still have something to save', () => {
+  // A canvas setting has no node to name it after, so it takes effect and
+  // lists nothing. Reading the list instead of the draft would make that
+  // change the one kind nobody could keep.
+  renderBanner({ empty: false, changes: [] });
+
+  expect(screen.getByTestId('canvas-draft-publish')).toBeEnabled();
+});
+
+test('a server that says nothing either way leaves saving alone', () => {
+  // An older server. Disabling the one way to keep the work on the strength
+  // of a missing field is the worse way to be wrong.
+  renderBanner();
+
+  expect(screen.getByTestId('canvas-draft-publish')).toBeEnabled();
+});
+
+test('discarding stays available with nothing to discard', () => {
+  // Save and Discard are the only ways out of editing, so if Save is off this
+  // has to be on or the draft cannot be left at all.
+  renderBanner({ empty: true });
+
+  expect(screen.getByTestId('canvas-draft-discard')).toBeEnabled();
+});
+
+test('the change list lines its columns up across rows', () => {
+  // The list is the grid, not each row: three columns sized once for the
+  // whole list, so every name begins at the same place. Laid out a row at a
+  // time, each tag sized to its own word and "Resized" pushed its name
+  // further right than "Moved" did.
+  //
+  // Asserted as the two declarations that make it work, because jsdom lays
+  // nothing out and so cannot be asked where anything ended up; the real
+  // check is in a browser.
+  renderBanner({ empty: false, changes });
+  fireEvent.click(screen.getByTestId('canvas-draft-changes'));
+
+  const list = screen.getByTestId('canvas-change-list');
+  expect(getComputedStyle(list).gridTemplateColumns).toBe('auto 1fr auto');
+  expect(getComputedStyle(list.firstElementChild as Element).display).toBe(
+    'contents',
   );
-  expect(coloured).toHaveLength(5);
+});
+
+test('discarding a draft with changes asks first', async () => {
+  renderBanner({ empty: false, changes });
+
+  fireEvent.click(screen.getByTestId('canvas-draft-discard'));
+
+  expect(await screen.findByText('Discard 2 change(s)?')).toBeInTheDocument();
+  expect(actions.discard).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button', { name: 'Keep editing' }));
+  expect(actions.discard).not.toHaveBeenCalled();
+});
+
+test('confirming the discard throws the draft away', async () => {
+  renderBanner({ empty: false, changes });
+
+  fireEvent.click(screen.getByTestId('canvas-draft-discard'));
+  const dialog = await screen.findByRole('dialog');
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Discard' }));
+
+  expect(actions.discard).toHaveBeenCalledTimes(1);
+});
+
+test('discarding an empty draft does not ask', () => {
+  renderBanner({ empty: true, changes: [] });
+
+  fireEvent.click(screen.getByTestId('canvas-draft-discard'));
+
+  expect(actions.discard).toHaveBeenCalledTimes(1);
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 });

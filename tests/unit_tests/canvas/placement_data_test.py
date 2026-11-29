@@ -31,6 +31,7 @@ from sqlalchemy.orm.session import Session
 
 from superset.canvas.data import PlacementData, query_context_payload, RuntimeFilter
 from superset.connectors.sqla.models import SqlaTable, SqlMetric, TableColumn
+from superset.errors import ErrorLevel, SupersetError, SupersetErrorType
 from superset.exceptions import SupersetSecurityException
 from superset.models.canvas import Canvas
 from superset.models.core import Database
@@ -113,6 +114,7 @@ def test_returns_rows_and_the_query_that_ran(
             "name": "main",
             "row_count": 1,
             "inline_data": [{"country": "FR", "count": 3}],
+            "coltypes": {},
             "query": "SELECT country ...",
             "language": "sql",
         }
@@ -147,10 +149,55 @@ def test_unknown_and_unbound_placements(
     run_binding.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "caller, status",
+    [("viewer", 200), ("stranger", 404), ("guest", 404)],
+)
+def test_data_follows_canvas_read_access(
+    client: Any,
+    full_api_access: None,
+    canvas: Any,
+    session: Session,
+    run_binding: MagicMock,
+    mocker: MockerFixture,
+    caller: str,
+    status: int,
+) -> None:
+    """The data endpoint walks the same access path as reading the canvas."""
+    from superset.subjects.models import Subject
+
+    viewer = Subject(id=1, label="viewer", type=1)
+    canvas.viewers = [viewer]
+    session.commit()
+    mocker.patch(
+        "superset.canvas.filters.security_manager.is_admin", return_value=False
+    )
+    mocker.patch(
+        "superset.canvas.filters.security_manager.is_guest_user",
+        return_value=caller == "guest",
+    )
+    mocker.patch("superset.subjects.filters.get_user_id", return_value=7)
+    mocker.patch(
+        "superset.subjects.utils.get_user_subject_ids_subquery",
+        return_value=[1] if caller in {"viewer", "guest"} else [2],
+    )
+
+    response = client.post(URL.format("chart"), json={})
+
+    assert response.status_code == status
+    assert run_binding.called is (status == 200)
+
+
 def test_without_dataset_access(
     client: Any, full_api_access: None, canvas: Any, run_binding: MagicMock
 ) -> None:
-    run_binding.side_effect = SupersetSecurityException(MagicMock())
+    run_binding.side_effect = SupersetSecurityException(
+        SupersetError(
+            message="Dataset access denied",
+            error_type=SupersetErrorType.DATASOURCE_SECURITY_ACCESS_ERROR,
+            level=ErrorLevel.ERROR,
+        )
+    )
 
     assert client.post(URL.format("chart"), json={}).status_code == 403
 
@@ -162,6 +209,31 @@ def test_rejects_malformed_filters(
         URL.format("chart"),
         json={"runtime_filters": [{"datasetId": 13, "column": "", "values": "FR"}]},
     )
+
+    assert response.status_code == 400
+    run_binding.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        pytest.param({"datasetId": 99}, id="dataset"),
+        pytest.param({"dataBinding": {"datasetId": 99}}, id="binding"),
+        pytest.param({"datasource": {"id": 99, "type": "table"}}, id="datasource"),
+        pytest.param({"user_id": 1}, id="user"),
+        pytest.param({"actor": {"id": 1}}, id="actor"),
+        pytest.param({"async": True}, id="async"),
+    ],
+)
+def test_placement_request_cannot_replace_source_or_actor(
+    client: Any,
+    full_api_access: None,
+    canvas: Any,
+    run_binding: MagicMock,
+    override: dict[str, Any],
+) -> None:
+    """Reject execution context supplied outside the stored placement binding."""
+    response = client.post(URL.format("chart"), json=override)
 
     assert response.status_code == 400
     run_binding.assert_not_called()
@@ -185,6 +257,99 @@ def test_a_draft_of_another_canvas_is_not_found(
 
     assert response.status_code == 404
     run_binding.assert_not_called()
+
+
+def test_fixed_filters_become_query_filters_and_sql_clauses() -> None:
+    payload = query_context_payload(
+        {
+            **BINDING,
+            "filters": [
+                {"column": "country", "op": "=", "value": "FR"},
+                {"column": "deal_size", "op": "IN", "value": ["Small", "Medium"]},
+                {"column": "status", "op": "IS NOT NULL"},
+                {"column": "active", "op": "IS TRUE"},
+                {"column": "order_date", "op": "TEMPORAL_RANGE", "value": "Last week"},
+                {"sql": "a > 1"},
+                {"sql": "SUM(revenue) > 100", "clause": "HAVING"},
+            ],
+        }
+    )
+
+    query = payload["queries"][0]
+    assert query["filters"] == [
+        {"col": "country", "op": "==", "val": "FR"},
+        {"col": "deal_size", "op": "IN", "val": ["Small", "Medium"]},
+        {"col": "status", "op": "IS NOT NULL", "val": None},
+        {"col": "active", "op": "IS TRUE", "val": None},
+        {"col": "order_date", "op": "TEMPORAL_RANGE", "val": "Last week"},
+    ]
+    assert query["extras"] == {
+        "where": "(a > 1)",
+        "having": "(SUM(revenue) > 100)",
+    }
+
+
+@pytest.mark.parametrize(
+    "stored, message",
+    [
+        # Explore's adhoc filter shape.
+        (
+            {
+                "expressionType": "SIMPLE",
+                "subject": "country",
+                "operator": "==",
+                "comparator": "Atlantis",
+            },
+            r"filter 0 \(column\) is not valid",
+        ),
+        ({"country": "Atlantis"}, r"filter 0 \(column\) is not valid"),
+        ({"column": "country", "op": "IN", "value": "Atlantis"}, "non-empty list"),
+        ({"column": "country", "op": "IS NULL", "value": "Atlantis"}, "no value"),
+        ({"column": "ds", "op": "TEMPORAL_RANGE", "value": 7}, "time range"),
+        # Reported against the SQL filter's field, not as a missing column.
+        ({"sql": "a > 1", "clause": "where"}, r"filter 0 \(clause\).*WHERE"),
+    ],
+)
+def test_a_filter_of_an_unknown_shape_is_refused_not_skipped(
+    stored: dict[str, Any], message: str
+) -> None:
+    """Skipping it would show every row under a filtered title."""
+    from superset.exceptions import QueryObjectValidationError
+
+    with pytest.raises(QueryObjectValidationError, match=message):
+        query_context_payload({**BINDING, "filters": [stored]})
+
+
+@pytest.mark.parametrize("stored", [{"column": "country"}, "country = 'FR'"])
+def test_filters_that_are_not_a_list_are_refused(stored: Any) -> None:
+    from superset.exceptions import QueryObjectValidationError
+
+    with pytest.raises(QueryObjectValidationError, match="filters are not valid"):
+        query_context_payload({**BINDING, "filters": stored})
+
+
+def test_a_filter_on_a_column_the_dataset_lacks_is_an_error_not_unfiltered_rows(
+    client: Any,
+    full_api_access: None,
+    aggregate_canvas: Canvas,
+    session: Session,
+    can_view_query: MagicMock,
+) -> None:
+    """The query pipeline drops such a filter and reports it as rejected."""
+    widget = session.query(Widget).one()
+    props = deepcopy(widget.props)
+    props["dataBinding"]["filters"] = [
+        {"column": "nonexistent", "op": "=", "value": "zzz"}
+    ]
+    widget.props = props
+    session.commit()
+
+    response = client.post(
+        f"/api/v1/canvas/{aggregate_canvas.id}/placement/amounts/data", json={}
+    )
+
+    assert response.status_code == 400
+    assert "nonexistent" in response.json["message"]
 
 
 def test_runtime_filters_narrow_only_the_bindings_dataset() -> None:
@@ -525,6 +690,7 @@ def test_initial_create_failure_leaves_no_persisted_objects(
         SimpleNamespace(explore_form_data_cache=SimpleCache()),
     )
     mocker.patch("superset.commands.canvas.draft.get_user_id", return_value=5)
+    mocker.patch("superset.security_manager.can_access_datasource", return_value=True)
     before = published_state(session)
     operations = deepcopy(ops)
     if operations:
@@ -542,130 +708,66 @@ def test_initial_create_failure_leaves_no_persisted_objects(
     assert published_state(session) == before
 
 
-def test_query_context_payload_time_grain_dimension_and_template_params() -> None:
-    from superset.canvas.data import query_context_payload
-
-    binding = {
-        "datasetId": 13,
-        "metrics": ["sales"],
-        "dimensions": ["order_date", "ship_date"],
-        "timeGrain": "P1D",
-        "timeGrainColumn": "ship_date",
-    }
-    payload = query_context_payload(
-        binding,
-        time_grain="P1W",
-        dimension="region",
-        template_params={"grain": "P1W", "top_n": 10},
-    )
-    query = payload["queries"][0]
-    assert query["columns"] == [
-        "region",
-        {
-            "sqlExpression": "ship_date",
-            "columnType": "BASE_AXIS",
-            "timeGrain": "P1W",
-            "label": "ship_date",
-        },
-    ]
-    assert query["template_params"] == {"grain": "P1W", "top_n": 10}
-
-
-def test_placement_data_rejects_invalid_time_grain(
-    client: Any,
-    full_api_access: None,
-    canvas: Any,
+@pytest.mark.parametrize("family", ["canvas", "future", "query-shaped", "unexpected"])
+def test_command_does_not_classify_definition_validation_failures(
+    mocker: MockerFixture,
+    family: str,
 ) -> None:
-    response = client.post(
-        URL.format("chart"),
-        json={"runtime_filters": [], "time_grain": "INVALID; DROP TABLE"},
+    """Only query execution failures belong to the query transport contract."""
+    from superset.commands.canvas.exceptions import CanvasInvalidError
+    from superset.commands.canvas.placement_data import GetPlacementDataCommand
+    from superset.exceptions import QueryObjectValidationError
+
+    class FutureCanvasValidationError(CanvasInvalidError):
+        """A later Canvas validation error must not require an API allowlist."""
+
+    error = {
+        "canvas": CanvasInvalidError(),
+        "future": FutureCanvasValidationError(),
+        "query-shaped": QueryObjectValidationError("Invalid definition field"),
+        "unexpected": RuntimeError("Definition resolution failed"),
+    }[family]
+    mocker.patch.object(GetPlacementDataCommand, "validate", side_effect=error)
+    query = mocker.patch("superset.commands.canvas.placement_data.run_binding")
+
+    with pytest.raises(type(error)) as exc_info:
+        GetPlacementDataCommand("100", "chart", []).run()
+
+    assert exc_info.value is error
+    query.assert_not_called()
+
+
+def test_command_query_failure_retains_classification_and_original_traceback(
+    mocker: MockerFixture,
+) -> None:
+    """A validated binding wraps only its query error, preserving the cause."""
+    from superset.canvas.query_errors import CanvasQueryFailedError
+    from superset.commands.canvas.placement_data import GetPlacementDataCommand
+    from superset.exceptions import SupersetParseError
+
+    mocker.patch("superset.security_manager.is_guest_user", return_value=False)
+    validated = False
+
+    def validate() -> None:
+        nonlocal validated
+        validated = True
+
+    error = SupersetParseError("SELECT broken", message="Repair the saved expression")
+
+    def query(*args: Any) -> None:
+        assert validated
+        raise error
+
+    mocker.patch.object(GetPlacementDataCommand, "validate", side_effect=validate)
+    mocker.patch(
+        "superset.commands.canvas.placement_data.run_binding", side_effect=query
     )
-    assert response.status_code == 400
+    with pytest.raises(CanvasQueryFailedError) as exc_info:
+        GetPlacementDataCommand("100", "chart", []).run()
 
-
-def test_normalize_time_grain_and_format_temporal_rows() -> None:
-    from superset.canvas.data import _format_temporal_rows, normalize_time_grain
-    from superset.utils.core import GenericDataType
-
-    assert normalize_time_grain("Month") == "P1M"
-    assert normalize_time_grain("quarter") == "P3M"
-    assert normalize_time_grain("Year") == "P1Y"
-    assert normalize_time_grain("P1W") == "P1W"
-
-    # 2004-01-01T00:00:00Z = 1072915200000 ms
-    # 2004-04-01T14:30:00Z = 1080829800000 ms
-    rows = [
-        {"order_date": 1072915200000, "sales": 100},
-        {"order_date": 1080829800000, "sales": 200},
-    ]
-    colnames = ["order_date", "sales"]
-    coltypes = [GenericDataType.TEMPORAL, GenericDataType.NUMERIC]
-
-    monthly = _format_temporal_rows(rows, colnames, coltypes, "P1M")
-    assert [r["order_date"] for r in monthly] == ["2004-01", "2004-04"]
-    quarterly = _format_temporal_rows(rows, colnames, coltypes, "P3M")
-    assert [r["order_date"] for r in quarterly] == ["2004-Q1", "2004-Q2"]
-    yearly = _format_temporal_rows(rows, colnames, coltypes, "P1Y")
-    assert [r["order_date"] for r in yearly] == ["2004", "2004"]
-    hourly = _format_temporal_rows(rows, colnames, coltypes, "PT1H")
-    assert [r["order_date"] for r in hourly] == [
-        "2004-01-01 00:00",
-        "2004-04-01 14:30",
-    ]
-    raw_daily = _format_temporal_rows(rows, colnames, coltypes, None)
-    assert [r["order_date"] for r in raw_daily] == [
-        "2004-01-01",
-        "2004-04-01 14:30",
-    ]
-
-
-def test_query_context_payload_metric_override_rewrites_orderby() -> None:
-    from superset.canvas.data import query_context_payload
-
-    binding = {
-        "datasetId": 13,
-        "metrics": ["total_sales", "order_count"],
-        "dimensions": ["product_line"],
-        "orderBy": [{"field": "total_sales", "descending": True}],
-    }
-    payload = query_context_payload(binding, metric="units_sold")
-    query = payload["queries"][0]
-    assert query["metrics"] == ["units_sold", "order_count"]
-    assert query["orderby"] == [["units_sold", False]]
-
-
-def test_query_context_payload_metric_override_deduplicates_matched_metric() -> None:
-    from superset.canvas.data import query_context_payload
-
-    binding = {
-        "datasetId": 13,
-        "metrics": [
-            {
-                "expressionType": "SIMPLE",
-                "column": {"column_name": "sales"},
-                "aggregate": "SUM",
-                "label": "total_sales",
-            },
-            {
-                "expressionType": "SIMPLE",
-                "column": {"column_name": "quantity_ordered"},
-                "aggregate": "SUM",
-                "label": "units_sold",
-            },
-            {
-                "expressionType": "SIMPLE",
-                "column": {"column_name": "order_number"},
-                "aggregate": "COUNT_DISTINCT",
-                "label": "orders",
-            },
-        ],
-        "dimensions": ["product_line"],
-        "orderBy": [{"field": "total_sales", "descending": False}],
-    }
-    payload = query_context_payload(binding, metric="units_sold")
-    query = payload["queries"][0]
-    assert [m["label"] for m in query["metrics"]] == [
-        "units_sold",
-        "orders",
-    ]
-    assert query["orderby"][0][0]["label"] == "units_sold"
+    assert exc_info.value.__cause__ is error
+    assert exc_info.value.error.status == 422
+    assert exc_info.value.error.error_type == "QueryError"
+    assert (
+        exc_info.value.error.errors[0].error_type == SupersetErrorType.INVALID_SQL_ERROR
+    )

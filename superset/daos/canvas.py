@@ -32,6 +32,10 @@ from superset.daos.base import BaseDAO
 from superset.models.canvas import Canvas, CanvasOp
 from superset.utils import json
 
+# The changes feed is readable by anyone who can read the canvas later, after
+# the content it carried may have been removed, so no op logs what it wrote.
+LOGGED_CONTENT_KEYS = frozenset({"props", "name"})
+
 
 class CanvasDAO(BaseDAO[Canvas]):
     base_filter = CanvasAccessFilter
@@ -70,14 +74,19 @@ class CanvasDAO(BaseDAO[Canvas]):
         return upgrade_inline_props(definition, get_widget_types())
 
     @staticmethod
-    def ops_since(canvas_id: int, revision: int) -> list[CanvasOp]:
-        """Logged operations after ``revision``, in application order."""
-        return (
-            db.session.query(CanvasOp)
-            .filter(CanvasOp.canvas_id == canvas_id, CanvasOp.revision > revision)
-            .order_by(CanvasOp.revision, CanvasOp.sequence)
-            .all()
+    def ops_since(
+        canvas_id: int, revision: int, until: int | None = None
+    ) -> list[CanvasOp]:
+        """
+        Logged operations after ``revision``, and at or before ``until`` when
+        given, in application order.
+        """
+        query = db.session.query(CanvasOp).filter(
+            CanvasOp.canvas_id == canvas_id, CanvasOp.revision > revision
         )
+        if until is not None:
+            query = query.filter(CanvasOp.revision <= until)
+        return query.order_by(CanvasOp.revision, CanvasOp.sequence).all()
 
     @staticmethod
     def oldest_logged_revision(canvas_id: int) -> int | None:
@@ -99,7 +108,13 @@ class CanvasDAO(BaseDAO[Canvas]):
                 canvas_id=canvas_id,
                 revision=revision,
                 sequence=sequence,
-                op=json.dumps(operation.op),
+                op=json.dumps(
+                    {
+                        key: value
+                        for key, value in operation.op.items()
+                        if key not in LOGGED_CONTENT_KEYS
+                    }
+                ),
                 touched=json.dumps(
                     [[touch.node_id, touch.group.value] for touch in operation.touched]
                 ),

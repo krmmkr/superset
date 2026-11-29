@@ -89,8 +89,8 @@ test('the chart menu keeps clear of the widget edge, plan or not', () => {
     return right;
   };
 
-  expect(menu(undefined)).toBe('20px');
-  expect(menu('tok-123')).toBe('20px');
+  expect(menu(undefined)).toBe('16px');
+  expect(menu('tok-123')).toBe('16px');
 });
 
 test('the controls anchor to the widget box, not to this frame', () => {
@@ -142,26 +142,4 @@ test('the chart menu goes into the chrome node a canvas offers', () => {
   expect(screen.getByText('chart')).toBeInTheDocument();
 
   chrome.remove();
-});
-
-test('maximize opens a modal and renders renderMaximized content', async () => {
-  render(
-    <WithQuery
-      query="SELECT 1"
-      language="sql"
-      datasource="13__table"
-      title="Sales Chart"
-      renderMaximized={() => <div>maximized chart</div>}
-    >
-      <div>inline chart</div>
-    </WithQuery>,
-    { useRedux: true, useRouter: true },
-  );
-
-  await userEvent.click(screen.getByRole('button', { name: 'More Options' }));
-  await userEvent.click(await screen.findByText('Maximize'));
-
-  const dialog = await screen.findByRole('dialog');
-  expect(dialog).toHaveTextContent('Sales Chart');
-  expect(dialog).toHaveTextContent('maximized chart');
 });

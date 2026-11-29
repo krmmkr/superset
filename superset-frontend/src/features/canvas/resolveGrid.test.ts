@@ -21,8 +21,11 @@ import path from 'path';
 import {
   fitContainers,
   fitPlacements,
+  insertIndex,
   previewGrid,
+  replayPlacements,
   resolveGrid,
+  withRoom,
   swapPlacements,
   type GridLayout,
   type GridTree,
@@ -542,4 +545,108 @@ test('a container that lays its children out some other way is left to the serve
       'root',
     ),
   ).toBeUndefined();
+});
+
+test('a node placed where insertIndex puts it is not moved again', () => {
+  // What a drag between grids rests on, and the one thing holding its preview
+  // to its write.
+  //
+  // The landing picks an index with `insertIndex`; the destination splices
+  // the widget in there and previews a `place`, which reorders by the very
+  // same rule. The server's `move` does not reorder at all -- it inserts at
+  // the index it was handed. So the two agree only because that second
+  // reorder is a no-op. Over forty thousand random grids it always was; this
+  // says so out loud, because nothing else did.
+  const columns = 12;
+  const layouts: Record<string, GridLayout> = {
+    a: { col: 1, row: 1, colSpan: 6, rowSpan: 2 },
+    b: { col: 7, row: 1, colSpan: 6, rowSpan: 2 },
+    c: { col: 1, row: 3, colSpan: 12, rowSpan: 2 },
+  };
+  const childIds = ['a', 'b', 'c'];
+  const resolved = resolveGrid(
+    childIds.map(id => layouts[id]),
+    columns,
+  );
+
+  const landings: GridPlacement[] = [
+    { col: 1, row: 1, colSpan: 6, rowSpan: 2 },
+    { col: 7, row: 1, colSpan: 4, rowSpan: 1 },
+    { col: 1, row: 3, colSpan: 12, rowSpan: 2 },
+    { col: 1, row: 9, colSpan: 6, rowSpan: 1 },
+    { col: 3, row: 2, colSpan: 8, rowSpan: 3 },
+  ];
+
+  landings.forEach(placement => {
+    const index = insertIndex(resolved, placement);
+    const spliced = [...childIds];
+    spliced.splice(index, 0, 'in');
+
+    const { order } = replayPlacements(
+      spliced,
+      { ...layouts, in: placement },
+      columns,
+      [{ nodeId: 'in', layout: placement }],
+    );
+
+    expect(order).toEqual(spliced);
+  });
+});
+
+test('a container is held open while a gesture inside it needs the room', () => {
+  // The live half of growing a container to fit. `fitContainers` reads the
+  // stored layouts, which a gesture has not reached, so the grid holding the
+  // gesture says what it has come to need and this makes room for it.
+  const childIds = ['g', 'below'];
+  const layouts: Record<string, GridLayout> = {
+    g: { col: 1, row: 1, colSpan: 24, rowSpan: 4 },
+    below: { col: 1, row: 5, colSpan: 24, rowSpan: 2 },
+  };
+
+  const shown = withRoom(childIds, layouts, {}, 24, { g: 9 });
+
+  expect(shown?.g).toEqual({ col: 1, row: 1, colSpan: 24, rowSpan: 9 });
+  // And what sits under it is pushed clear rather than drawn over.
+  expect(shown?.below.row).toBe(10);
+});
+
+test('and is left alone when it already has the room', () => {
+  // Which is almost always, so the caller keeps the placements it had rather
+  // than a second derivation of them.
+  const childIds = ['g'];
+  const layouts: Record<string, GridLayout> = {
+    g: { col: 1, row: 1, colSpan: 24, rowSpan: 9 },
+  };
+
+  expect(withRoom(childIds, layouts, {}, 24, { g: 9 })).toBeUndefined();
+  expect(withRoom(childIds, layouts, {}, 24, {})).toBeUndefined();
+});
+
+test('a container is only ever held open, never squeezed', () => {
+  const childIds = ['g'];
+  const layouts: Record<string, GridLayout> = {
+    g: { col: 1, row: 1, colSpan: 24, rowSpan: 9 },
+  };
+
+  expect(withRoom(childIds, layouts, {}, 24, { g: 2 })).toBeUndefined();
+});
+
+test('a container is measured at the height it is shown, not the one stored', () => {
+  // A tab stores no layout and is sized to fit by the server, so its stored
+  // height says one row while it is shown at six.
+  const childIds = ['tab', 'other'];
+  const layouts: Record<string, GridLayout> = { tab: {}, other: {} };
+  const placements = {
+    tab: { col: 1, row: 1, colSpan: 24, rowSpan: 6 },
+    other: { col: 1, row: 7, colSpan: 24, rowSpan: 5 },
+  };
+
+  expect(
+    withRoom(childIds, layouts, placements, 24, { tab: 4 }),
+  ).toBeUndefined();
+
+  const shown = withRoom(childIds, layouts, placements, 24, { tab: 8 });
+  expect(shown?.tab).toEqual({ col: 1, row: 1, colSpan: 24, rowSpan: 8 });
+  // Its sibling keeps the height it was shown at rather than its stored one.
+  expect(shown?.other).toEqual({ col: 1, row: 9, colSpan: 24, rowSpan: 5 });
 });

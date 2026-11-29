@@ -19,13 +19,15 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import Mock, patch
 
 import pytest
 from fastmcp import Client
 from flask import g
 from jsonschema import Draft202012Validator, ValidationError
+from pydantic import BaseModel, Field
+from superset_core.widgets import Widget
 
 from superset.canvas.definition.schemas import DEFINITION_VERSION
 from superset.mcp_service.app import mcp
@@ -37,12 +39,18 @@ from superset.mcp_service.widgets.tool.list_widget_types import (
     _list_widget_types_impl,
 )
 from superset.utils import json
-from superset.widgets.builtin import Balloons
+from tests.unit_tests.widgets.series_widget import (
+    series_widget,  # noqa: F401
+    SeriesWidget,
+    WIDGET_TYPE,
+)
+
+pytestmark = pytest.mark.usefixtures("series_widget")
 
 
 def test_list_widget_types_impl() -> None:
     ids = {b["id"] for b in _list_widget_types_impl()}
-    assert {"metric-tile", "ag-grid-table", "balloons"} <= ids
+    assert {"metric-tile", "ag-grid-table", "echarts"} <= ids
 
 
 def test_list_widget_types_names_required_props_and_grid_columns() -> None:
@@ -54,7 +62,7 @@ def test_list_widget_types_names_required_props_and_grid_columns() -> None:
 
 
 def test_get_widget_control_schema_is_minimal() -> None:
-    result = _get_widget_control_schema_impl("balloons")
+    result = _get_widget_control_schema_impl(WIDGET_TYPE)
     assert result["x-disclosure"] == "minimal"
     assert result["properties"]["customize"]["x-collapsed"] is True
     # Mandatory leaves are surfaced inline.
@@ -67,12 +75,12 @@ def test_get_widget_control_schema_is_minimal() -> None:
 def test_get_widget_control_schema_unknown_type_error() -> None:
     result = _get_widget_control_schema_impl("does-not-exist")
     assert result["error"]["error_type"] == "invalid_widget_type"
-    assert "balloons" in result["valid_widget_types"]
+    assert WIDGET_TYPE in result["valid_widget_types"]
 
 
 def test_get_widget_control_schema_drills_into_enriched_series() -> None:
     result = _get_widget_control_schema_impl(
-        "balloons",
+        WIDGET_TYPE,
         paths=["customize/series"],
         control_values={
             "dataBinding": {"datasetId": 1, "metrics": ["count"], "dimensions": ["g"]}
@@ -85,7 +93,7 @@ def test_get_widget_control_schema_drills_into_enriched_series() -> None:
 
 def test_get_widget_control_schema_expands_multiple_paths_at_once() -> None:
     result = _get_widget_control_schema_impl(
-        "balloons", paths=["dataBinding", "customize"]
+        WIDGET_TYPE, paths=["dataBinding", "customize"]
     )
     # Both requested branches come back in one call, keyed by path.
     assert set(result["subtrees"]) == {"dataBinding", "customize"}
@@ -94,7 +102,7 @@ def test_get_widget_control_schema_expands_multiple_paths_at_once() -> None:
 
 
 def test_get_widget_control_schema_bad_path_error() -> None:
-    result = _get_widget_control_schema_impl("balloons", paths=["nope/nope"])
+    result = _get_widget_control_schema_impl(WIDGET_TYPE, paths=["nope/nope"])
     assert result["error"]["error_type"] == "invalid_path"
 
 
@@ -106,11 +114,7 @@ def test_filter_schema_accepts_discovered_values_without_loading_choices(
 ) -> None:
     with (
         patch(
-            "superset.widgets.builtin.FilterSelect.get_control_schema",
-            side_effect=AssertionError("MCP must not run the dropdown enrichers"),
-        ),
-        patch(
-            "superset.widgets.builtin.DatasetDAO.find_all",
+            "superset.widgets.builtin.DatasetDAO.list",
             side_effect=AssertionError("MCP must not load the dataset catalog"),
         ),
         patch(
@@ -146,6 +150,93 @@ def test_filter_schema_accepts_discovered_values_without_loading_choices(
             validator.validate(invalid)
 
 
+@pytest.mark.parametrize(
+    "control_values",
+    [
+        None,
+        {
+            "source": {"dataset": 13, "column": "country"},
+            "style": "blue",
+            "third": "value",
+        },
+    ],
+)
+def test_extension_static_fields_skip_sources_but_preserve_styling(
+    control_values: dict[str, Any] | None,
+) -> None:
+    class Source(BaseModel):
+        dataset: int = Field(json_schema_extra={"x-dynamic": True})
+        column: str = Field(
+            min_length=1,
+            json_schema_extra={"x-dynamic": True, "x-dependsOn": ["source/dataset"]},
+        )
+
+    class Controls(BaseModel):
+        source: Source
+        style: str = Field(json_schema_extra={"x-dynamic": True})
+        third: str = Field(min_length=1, json_schema_extra={"x-dynamic": True})
+        mode: Literal["single", "multiple"] = "single"
+
+    def populate_style(
+        _schema: dict[str, Any],
+        node: dict[str, Any],
+        _parsed: BaseModel | None,
+        _series: list[str],
+        _upstream: dict[str, Any],
+    ) -> None:
+        node["enum"] = ["blue", "red"]
+        node["x-enumNames"] = ["Blue", "Red"]
+
+    source_enricher = Mock(side_effect=AssertionError("Do not load source choices"))
+
+    class ExtensionWidget(Widget):
+        widget_type = "extension.filter"
+        controls_class = Controls
+        mcp_static_fields = {
+            "source/dataset": "Discover a source first.",
+            "source/column": "Discover members of the selected source.",
+        }
+        enrichers = {
+            "source/dataset": source_enricher,
+            "source/column": source_enricher,
+            "style": populate_style,
+        }
+
+    with patch(
+        "superset.mcp_service.widgets.tool.get_widget_control_schema.resolve_widget",
+        return_value=ExtensionWidget,
+    ):
+        schema = _get_widget_control_schema_impl(
+            "extension.filter", control_values=control_values
+        )
+        subtrees = _get_widget_control_schema_impl(
+            "extension.filter",
+            paths=["source/dataset", "source/column", "third"],
+            control_values=control_values,
+        )["subtrees"]
+    source_enricher.assert_not_called()
+    Draft202012Validator(schema).validate(
+        {
+            "source": {"dataset": 13, "column": "country"},
+            "style": "blue",
+            "third": "value",
+        }
+    )
+    assert schema["properties"]["style"]["enum"] == ["blue", "red"]
+    assert schema["properties"]["style"]["x-enumNames"] == ["Blue", "Red"]
+    assert schema["properties"]["mode"]["enum"] == ["single", "multiple"]
+    for field in subtrees.values():
+        assert "enum" not in field
+        assert "x-enumNames" not in field
+    assert subtrees["source/column"]["x-dependsOn"] == ["source/dataset"]
+    assert "Discover members" in subtrees["source/column"]["description"]
+    with pytest.raises(ValidationError):
+        Draft202012Validator(subtrees["third"]).validate("")
+    # A prior MCP call must not mutate class enrichers or the human schema.
+    with pytest.raises(AssertionError, match="Do not load source choices"):
+        ExtensionWidget.get_control_schema(control_values)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name", ["list_widget_types", "get_widget_control_schema"])
 @pytest.mark.parametrize("resource", ["Canvas", "Chart", None])
@@ -170,20 +261,20 @@ async def test_widget_discovery_requires_canvas_read(app, name, resource) -> Non
 async def test_discovery_versions_follow_the_canonical_contract() -> None:
     # A registered extension may have a different props version from the Canvas
     # definition format. Neither response may substitute a hard-coded version.
-    with patch.object(Balloons, "schema_version", 7):
+    with patch.object(SeriesWidget, "schema_version", 7):
         async with Client(mcp) as client:
             result = await client.call_tool("list_widget_types", {})
             catalog = json.loads(result.content[0].text)
             assert catalog["definition_version"] == DEFINITION_VERSION
             types = {item["id"]: item for item in catalog["widget_types"]}
-            assert types["balloons"]["schema_version"] == 7
+            assert types[WIDGET_TYPE]["schema_version"] == 7
             assert all("properties" not in item for item in types.values())
             for extra in ({}, {"paths": ["customize"]}, {"paths": ["invalid"]}):
                 result = await client.call_tool(
-                    "get_widget_control_schema", {"widget_type": "balloons", **extra}
+                    "get_widget_control_schema", {"widget_type": WIDGET_TYPE, **extra}
                 )
                 detail = json.loads(result.content[0].text)
-                assert detail["widget_type"] == "balloons"
+                assert detail["widget_type"] == WIDGET_TYPE
                 assert detail["schema_version"] == 7
                 assert detail["definition_version"] == catalog["definition_version"]
             result = await client.call_tool(
@@ -224,7 +315,7 @@ async def test_tools_registered_and_callable() -> None:
         # Passing paths returns the requested subtrees instead of the root.
         drilled = await client.call_tool(
             "get_widget_control_schema",
-            {"widget_type": "balloons", "paths": ["dataBinding"]},
+            {"widget_type": WIDGET_TYPE, "paths": ["dataBinding"]},
         )
         drilled_data = json.loads(drilled.content[0].text)
         assert "datasetId" in drilled_data["subtrees"]["dataBinding"]["properties"]

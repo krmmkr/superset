@@ -95,10 +95,9 @@ def update_canvas(
     title: str | None = None,
     slug: str | None = None,
     description: str | None = None,
-    css: str | None = None,
 ) -> CanvasWriteResponse:
-    """Change a canvas' title, slug, description, or custom CSS (by id or
-    UUID). Its contents change only through a draft (``create_canvas_draft``).
+    """Change a canvas' title, slug or description (by id or UUID). Its
+    contents change only through a draft (``create_canvas_draft``).
     """
     changes = {
         key: value
@@ -106,7 +105,6 @@ def update_canvas(
             "title": title,
             "slug": slug,
             "description": description,
-            "css": css,
         }.items()
         if value is not None
     }

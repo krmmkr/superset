@@ -16,9 +16,15 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import type { canvas as canvasApi } from '@apache-superset/core';
-import { fireEvent, render, screen } from 'spec/helpers/testing-library';
-import { canvas } from 'src/core';
+import type { CanvasRendererProps } from 'src/core/canvas/types';
+import {
+  fireEvent,
+  render as baseRender,
+  screen,
+  within,
+} from 'spec/helpers/testing-library';
+import { registerWidgetRenderer } from 'src/core';
+import { BUILTIN_RENDERERS } from './builtinRenderers';
 import CanvasGrid, {
   emptyScopeValues,
   EventValues,
@@ -26,6 +32,11 @@ import CanvasGrid, {
 } from './CanvasGrid';
 import { CanvasDefinitionResult, CanvasSettings, DraftChange } from './types';
 import type { CanvasLayout } from './useCanvasLayout';
+import { supersetTheme } from '@apache-superset/core/theme';
+
+// The layout hook reports gestures through redux.
+const render: typeof baseRender = (ui, options) =>
+  baseRender(ui, { useRedux: true, ...options });
 
 const settings: CanvasSettings = {
   refresh: { interval: 0, stagger: 0, exempt: [] },
@@ -104,7 +115,7 @@ const Chart = ({
   colors,
   showTimestamp,
   refreshKey,
-}: canvasApi.CanvasWidgetProps) => (
+}: CanvasRendererProps) => (
   <div>
     <span>{`chart ${props?.title} filters=${JSON.stringify(filters)}`}</span>
     <span>{`cross=${JSON.stringify(crossFilters)}`}</span>
@@ -112,10 +123,7 @@ const Chart = ({
     <span>{`colors=${colors.scheme} timestamp=${showTimestamp} refresh=${refreshKey}`}</span>
   </div>
 );
-const CrossSource = ({
-  setCrossFilter,
-  publish,
-}: canvasApi.CanvasWidgetProps) => (
+const CrossSource = ({ setCrossFilter, publish }: CanvasRendererProps) => (
   <>
     <button type="button" onClick={() => setCrossFilter('France')}>
       cross filter
@@ -128,20 +136,24 @@ const CrossSource = ({
     </button>
   </>
 );
-const Filter = ({ setFilterValue }: canvasApi.CanvasWidgetProps) => (
+const Filter = ({ setFilterValue }: CanvasRendererProps) => (
   <button type="button" onClick={() => setFilterValue('EMEA')}>
     set filter
   </button>
 );
-const Group = ({ renderGrid }: canvasApi.CanvasWidgetProps) => (
+const Group = ({ renderGrid }: CanvasRendererProps) => (
   <section aria-label="group">{renderGrid()}</section>
 );
 
 const registrations = [
-  canvas.registerWidgetRenderer('test.chart', Chart),
-  canvas.registerWidgetRenderer('test.filter', Filter),
-  canvas.registerWidgetRenderer('test.group', Group),
-  canvas.registerWidgetRenderer('test.odd', CrossSource),
+  registerWidgetRenderer('test.chart', Chart),
+  registerWidgetRenderer('test.filter', Filter),
+  registerWidgetRenderer('test.group', Group),
+  registerWidgetRenderer('test.odd', CrossSource),
+  // The real containers, for the marks that sit in their own chrome.
+  ...['group', 'tabs', 'tab', 'filter.select'].map(widgetType =>
+    registerWidgetRenderer(widgetType, BUILTIN_RENDERERS[widgetType]),
+  ),
 ];
 
 const layoutOf = (
@@ -162,9 +174,14 @@ const layoutOf = (
   filterScopes: gridResult.filterScopes,
   crossFilterScopes: gridResult.crossFilterScopes,
   customizationScopes: gridResult.customizationScopes,
+  eventScopes: gridResult.eventScopes,
+  // The marks read this from the layout, not from the fetched definition: a
+  // write updates the layout at once, while the definition waits for a poll.
+  changes: gridResult.changes,
   remove: jest.fn(),
   removed: new Set<string>(),
   dismissError: jest.fn(),
+  adopt: jest.fn(),
 });
 
 /** A layout with fields overridden, for the acknowledged-state reads. */
@@ -211,10 +228,8 @@ test('renders widgets through their renderers, nested in grid containers', () =>
 test('shows placeholders for unavailable widgets and unregistered types', () => {
   renderGrid();
 
-  expect(screen.getByText('This widget is unavailable')).toBeInTheDocument();
-  expect(
-    screen.getByText('No renderer for widget type "test.unknown"'),
-  ).toBeInTheDocument();
+  // One for the missing widget, one for the type with no renderer.
+  expect(screen.getAllByText('This widget is unavailable')).toHaveLength(2);
 });
 
 test('filter values reach the nodes in the filter scope', () => {
@@ -330,12 +345,16 @@ test('a nested grid resizes against its own column count, not the root', () => {
   const group = screen.getByRole('region', { name: 'group' });
   dragRight(group.querySelector('[data-corner="se"]') as HTMLElement, 2000);
 
-  expect(place).toHaveBeenCalledWith('c1', {
-    col: 1,
-    row: 1,
-    colSpan: 12,
-    rowSpan: 1,
-  });
+  expect(place).toHaveBeenCalledWith(
+    'c1',
+    {
+      col: 1,
+      row: 1,
+      colSpan: 12,
+      rowSpan: 1,
+    },
+    'resize',
+  );
 });
 
 test("a nested resize honours the widget's declared minimum span", () => {
@@ -350,12 +369,16 @@ test("a nested resize honours the widget's declared minimum span", () => {
   // stays put, so it is the minimum that stops it.
   dragRight(group.querySelector('[data-corner="se"]') as HTMLElement, -2000);
 
-  expect(place).toHaveBeenCalledWith('c1', {
-    col: 1,
-    row: 1,
-    colSpan: 2,
-    rowSpan: 1,
-  });
+  expect(place).toHaveBeenCalledWith(
+    'c1',
+    {
+      col: 1,
+      row: 1,
+      colSpan: 2,
+      rowSpan: 1,
+    },
+    'resize',
+  );
 });
 
 test('a press inside a group drags the widget, not the group', () => {
@@ -410,6 +433,30 @@ test("the acknowledged reading order wins over the definition's", () => {
   expect(rendered).toEqual(['g', 'f', 'lost']);
 });
 
+test('an ordered id the definition does not know yet is skipped, not thrown on', () => {
+  render(
+    <CanvasGrid
+      canvasId={7}
+      result={result}
+      values={emptyScopeValues()}
+      onValueChange={jest.fn()}
+      layout={layoutWith(result, {
+        childOrder: {
+          root: ['f', 'g', 'fresh', 'lost', 'odd', 'unknown'],
+          g: ['c1', 'fresh-child'],
+        },
+      })}
+      editable={false}
+    />,
+  );
+
+  expect(screen.getByRole('region', { name: 'group' })).toHaveTextContent(
+    'chart Revenue filters=[]',
+  );
+  expect(document.querySelector('[data-node-id="fresh"]')).toBeNull();
+  expect(document.querySelector('[data-node-id="fresh-child"]')).toBeNull();
+});
+
 test('the acknowledged span limits are what a resize clamps to', () => {
   // A container's row minimum follows the rows its children occupy, so a
   // write moves it. Clamping to the definition's limits would let the user
@@ -433,12 +480,16 @@ test('the acknowledged span limits are what a resize clamps to', () => {
   const group = screen.getByRole('region', { name: 'group' });
   dragRight(group.querySelector('[data-corner="se"]') as HTMLElement, -2000);
 
-  expect(place).toHaveBeenCalledWith('c1', {
-    col: 1,
-    row: 1,
-    colSpan: 5,
-    rowSpan: 1,
-  });
+  expect(place).toHaveBeenCalledWith(
+    'c1',
+    {
+      col: 1,
+      row: 1,
+      colSpan: 5,
+      rowSpan: 1,
+    },
+    'resize',
+  );
 });
 
 test('a widget dragged out of a group moves into the grid it was dropped on', () => {
@@ -524,6 +575,7 @@ test('a widget dragged out of a group moves into the grid it was dropped on', ()
     // half of the root's twenty-four. Keeping the number would halve it on
     // screen; keeping the proportion is what the drop promised.
     { col: 1, row: 12, colSpan: 12, rowSpan: 1 },
+    'drag',
   );
 });
 
@@ -758,7 +810,7 @@ test('a group does not scroll; a chart still does', () => {
     '[data-node-id="lost"] > div > div',
   ) as HTMLElement;
 
-  expect(getComputedStyle(group).overflow).toBe('hidden');
+  expect(getComputedStyle(group).overflow).toBe('clip');
   expect(getComputedStyle(chart).overflow).toBe('auto');
 });
 
@@ -953,24 +1005,48 @@ test('publishing a scope kind on the generic bus does nothing', () => {
 
 const marked = (...changes: DraftChange[]) => ({ ...result, changes });
 
+/** The box a node's content renders in. */
+const contentOf = (container: HTMLElement, nodeId: string) =>
+  container.querySelector(
+    `[data-node-id="${nodeId}"] > .canvas-interactive > .canvas-content`,
+  ) as HTMLElement;
+
+/** A node's own change mark, drawn by the surface over its box. */
+const markOf = (container: HTMLElement, nodeId: string) =>
+  Array.from(
+    container.querySelectorAll<HTMLElement>('[data-test="canvas-widget-mark"]'),
+  ).find(
+    mark =>
+      mark.closest('[data-node-id]')?.getAttribute('data-node-id') === nodeId,
+  );
+
 test('a widget carries the mark of what just happened to it', () => {
-  renderGrid(emptyScopeValues(), jest.fn(), {
+  const { container } = renderGrid(emptyScopeValues(), jest.fn(), {
     ...marked({ kind: 'moved', nodeId: 'c1', by: 'user' }),
     titles: { c1: 'Revenue' },
   });
 
-  expect(screen.getByTestId('canvas-widget-mark')).toHaveTextContent('Moved');
+  const mark = markOf(container, 'c1') as HTMLElement;
+  expect(mark).toHaveTextContent('Moved');
+  // Over the widget, beside its handles, not in its title row: the widget
+  // reserves no room for it.
+  expect(contentOf(container, 'c1')).not.toContainElement(mark);
+  expect(
+    screen.getByTestId('canvas-widget-title').parentElement,
+  ).not.toContainElement(mark);
 });
 
 test('a changed widget with no name still says what happened', () => {
-  // The mark is the news; a widget nobody named has it just the same.
-  renderGrid(
+  // The mark is the news; a widget nobody named has it just the same, and no
+  // title row appears to hold it.
+  const { container } = renderGrid(
     emptyScopeValues(),
     jest.fn(),
     marked({ kind: 'new', nodeId: 'c1', by: 'ai' }),
   );
 
-  expect(screen.getByTestId('canvas-widget-mark')).toHaveTextContent('New');
+  expect(markOf(container, 'c1')).toHaveTextContent('New');
+  expect(screen.queryByTestId('canvas-widget-title')).not.toBeInTheDocument();
 });
 
 test('a widget that was both edited and moved says it was edited', () => {
@@ -987,6 +1063,125 @@ test('a widget that was both edited and moved says it was edited', () => {
   );
 
   expect(screen.getByTestId('canvas-widget-mark')).toHaveTextContent('Edited');
+});
+
+const cardOf = (container: HTMLElement, nodeId: string) =>
+  contentOf(container, nodeId).querySelector(
+    '[data-test="canvas-widget-card"]',
+  ) as HTMLElement;
+
+test.each([
+  ['new', supersetTheme.colorSuccess],
+  ['edited', supersetTheme.colorInfo],
+] as const)('a %s widget is outlined on its card', (kind, colour) => {
+  const { container } = renderGrid(
+    emptyScopeValues(),
+    jest.fn(),
+    marked({ kind, nodeId: 'c1', by: 'ai' }),
+  );
+
+  expect(cardOf(container, 'c1')).toHaveStyle({ borderColor: colour });
+});
+
+test.each(['moved', 'resized'] as const)(
+  'a %s widget is tagged but keeps its plain border',
+  kind => {
+    const { container } = renderGrid(
+      emptyScopeValues(),
+      jest.fn(),
+      marked({ kind, nodeId: 'c1', by: 'user' }),
+    );
+
+    expect(markOf(container, 'c1')).toBeInTheDocument();
+    expect(cardOf(container, 'c1')).toHaveStyle({
+      borderColor: supersetTheme.colorBorder,
+    });
+  },
+);
+
+test('a canvas whose every widget is new marks none of them', () => {
+  // Never saved: everything on it is new, so marking it says nothing.
+  const { container } = renderGrid(
+    emptyScopeValues(),
+    jest.fn(),
+    marked(
+      ...result.definition.root.children.map(
+        nodeId => ({ kind: 'new', nodeId, by: 'ai' }) as DraftChange,
+      ),
+    ),
+  );
+
+  expect(screen.queryByTestId('canvas-widget-mark')).not.toBeInTheDocument();
+  expect(container.querySelector('[data-change]')).toBeNull();
+});
+
+test('leaf widgets sit on a card, containers do not', () => {
+  const { container } = renderGrid();
+
+  expect(cardOf(container, 'c1')).toBeInTheDocument();
+  expect(cardOf(container, 'f')).toBeInTheDocument();
+  expect(
+    container.querySelector(
+      '[data-node-id="g"] > .canvas-interactive > .canvas-content > [data-test="canvas-widget-card"]',
+    ),
+  ).toBeNull();
+});
+
+test('a card fills its cell and scrolls its own body', () => {
+  const { container } = renderGrid(emptyScopeValues(), jest.fn(), {
+    ...result,
+    titles: { c1: 'Revenue' },
+  });
+
+  const card = cardOf(container, 'c1');
+  expect(card).toHaveStyle({ height: '100%', display: 'flex' });
+  const body = card.lastElementChild as HTMLElement;
+  expect(body).toHaveStyle({ overflow: 'auto', minHeight: '0' });
+});
+
+test('a filter labels itself rather than taking a title row', () => {
+  renderGrid(emptyScopeValues(), jest.fn(), {
+    ...result,
+    widgetTypes: { ...result.widgetTypes, f: 'filter.select' },
+    titles: { f: 'Region' },
+  });
+
+  expect(screen.queryByTestId('canvas-widget-title')).not.toBeInTheDocument();
+  expect(screen.getByTestId('canvas-filter-label')).toHaveTextContent('Region');
+});
+
+test('a mark is shown on a canvas at rest and takes no presses', () => {
+  const { container } = renderGrid(
+    emptyScopeValues(),
+    jest.fn(),
+    marked({ kind: 'moved', nodeId: 'c1', by: 'user' }),
+    jest.fn(),
+    false,
+  );
+
+  const mark = markOf(container, 'c1') as HTMLElement;
+  expect(mark).toBeVisible();
+  const slot = getComputedStyle(mark.parentElement as HTMLElement);
+  expect(slot.pointerEvents).toBe('none');
+  // Left of the remove button and the grip: 6 units each, a unit apart, 4 in
+  // from the right edge, plus a gap.
+  expect(slot.right).toBe('76px');
+});
+
+test('a title reserves no room for the handles while editing', () => {
+  // Titles used to shift right on entering a plan to clear the grip; the
+  // handles sit on their own backdrop over the row instead.
+  renderGrid(
+    emptyScopeValues(),
+    jest.fn(),
+    { ...result, titles: { c1: 'Revenue' } },
+    jest.fn(),
+    true,
+  );
+
+  const row = screen.getByTestId('canvas-widget-title')
+    .parentElement as HTMLElement;
+  expect(['', '0px']).toContain(getComputedStyle(row).paddingLeft);
 });
 
 test('an unchanged canvas marks nothing', () => {
@@ -1012,10 +1207,10 @@ test('the tag on a widget carries the same colour as the list', () => {
   const { container } = renderGrid(
     emptyScopeValues(),
     jest.fn(),
-    marked({ kind: 'resized', nodeId: 'c1', by: 'user' }),
+    marked({ kind: 'edited', nodeId: 'c1', by: 'user' }),
   );
 
-  expect(container.querySelector('.ant-tag-purple')).not.toBeNull();
+  expect(container.querySelector('.ant-tag-processing')).not.toBeNull();
 });
 
 test('a group grows to hold a widget dropped past its last row', () => {
@@ -1056,310 +1251,276 @@ test('a group that already holds what is in it keeps the height it was sent', ()
   ).toBe('2/span 4');
 });
 
-test('per-widget cardStyles apply background, borderless, subtitle, and hideTitle', () => {
-  const styledResult: CanvasDefinitionResult = {
+test('a group is held open while a widget inside it is resized', () => {
+  // The container grows to fit on the write, and the client mirrors that from
+  // the stored layouts -- neither of which a live gesture has reached. So
+  // dragging a widget taller than its group pushed its siblings past the
+  // group's bottom edge, and a container does not clip mid-gesture, so they
+  // were drawn over whatever came after it until the drop put it right.
+  // Its own fixture: the shared one is written with every layout auto-placed
+  // while its placements are explicit, and growing a container re-resolves
+  // the grid from the layouts -- which there would answer differently. The
+  // two agree on a real canvas, since the placements are what resolving the
+  // layouts produced.
+  const placed: CanvasDefinitionResult = {
     ...result,
-    titles: { ...result.titles, c1: 'Revenue', odd: 'Odd Title' },
-    definition: {
-      ...result.definition,
-      settings: {
-        ...result.definition.settings,
-        display: {
-          ...result.definition.settings.display,
-          cardStyles: {
-            c1: {
-              backgroundColor: 'rgb(240, 248, 255)',
-              borderless: true,
-              subtitle: 'Last 30 days',
-              titleAlign: 'center',
-            },
-            odd: {
-              hideTitle: true,
-            },
-          },
-        },
-      },
+    chromeRows: { g: 1 },
+    layouts: {
+      ...result.layouts,
+      f: { col: 1, row: 1, colSpan: 24, rowSpan: 1 },
+      g: { col: 1, row: 2, colSpan: 24, rowSpan: 4 },
+      lost: { col: 1, row: 6, colSpan: 12, rowSpan: 1 },
+      odd: { col: 13, row: 6, colSpan: 12, rowSpan: 1 },
+      unknown: { col: 1, row: 7, colSpan: 24, rowSpan: 1 },
+      c1: { col: 1, row: 1, colSpan: 6, rowSpan: 1 },
     },
   };
-  const { container } = renderGrid(emptyScopeValues(), jest.fn(), styledResult);
-
-  const c1Node = container.querySelector('[data-node-id="c1"]') as HTMLElement;
-  const c1Card = c1Node.querySelector(
-    '[data-test="canvas-widget-card"]',
-  ) as HTMLElement;
-  expect(c1Card).toHaveAttribute('data-borderless', 'true');
-  expect(getComputedStyle(c1Card).backgroundColor).toBe('rgb(240, 248, 255)');
-  expect(
-    c1Node.querySelector('[data-test="canvas-widget-subtitle"]'),
-  ).toHaveTextContent('Last 30 days');
-  expect(
-    c1Node.querySelector('[data-test="canvas-widget-title"]'),
-  ).toHaveTextContent('Revenue');
-
-  const oddNode = container.querySelector(
-    '[data-node-id="odd"]',
-  ) as HTMLElement;
-  expect(oddNode.querySelector('[data-test="canvas-widget-title"]')).toBeNull();
-});
-
-test('inline title editing in edit mode dispatches rename op', () => {
-  const onApplyOps = jest.fn().mockResolvedValue(undefined);
-  const titledResult: CanvasDefinitionResult = {
-    ...result,
-    titles: { ...result.titles, c1: 'Revenue' },
-  };
-  const { container } = render(
-    <CanvasGrid
-      canvasId={7}
-      result={titledResult}
-      values={emptyScopeValues()}
-      onValueChange={jest.fn()}
-      layout={layoutOf(titledResult)}
-      editable
-      onApplyOps={onApplyOps}
-    />,
+  const { container } = renderGrid(
+    emptyScopeValues(),
+    jest.fn(),
+    placed,
+    jest.fn(),
+    true,
   );
-
-  const c1Node = container.querySelector('[data-node-id="c1"]') as HTMLElement;
-  expect(
-    c1Node.querySelector('[data-test="canvas-widget-rename-btn"]'),
-  ).toBeNull();
-  const titleEl = c1Node.querySelector(
-    '[data-test="canvas-widget-title"]',
-  ) as HTMLElement;
-  fireEvent.doubleClick(titleEl);
-
-  const input = c1Node.querySelector(
-    '[data-test="canvas-widget-title-input"]',
-  ) as HTMLInputElement;
-  fireEvent.change(input, { target: { value: 'Net Revenue' } });
-  fireEvent.keyDown(input, { key: 'Enter', code: 'Enter', charCode: 13 });
-
-  expect(onApplyOps).toHaveBeenCalledWith([
-    { op: 'rename', id: 'c1', name: 'Net Revenue' },
-  ]);
-});
-
-test('quick card style popover in edit mode dispatches set_settings op', async () => {
-  const onApplyOps = jest.fn().mockResolvedValue(undefined);
-  const titledResult: CanvasDefinitionResult = {
-    ...result,
-    titles: { ...result.titles, c1: 'Revenue' },
-  };
-  const { container } = render(
-    <CanvasGrid
-      canvasId={7}
-      result={titledResult}
-      values={emptyScopeValues()}
-      onValueChange={jest.fn()}
-      layout={layoutOf(titledResult)}
-      editable
-      onApplyOps={onApplyOps}
-    />,
-  );
-
-  const c1Node = container.querySelector('[data-node-id="c1"]') as HTMLElement;
-  const styleBtn = c1Node.querySelector(
-    '[data-test="canvas-widget-style-btn"]',
-  ) as HTMLElement;
-  fireEvent.click(styleBtn);
-
-  const tintBtn = await screen.findByRole('button', { name: 'Blue' });
-  fireEvent.click(tintBtn);
-
-  expect(onApplyOps).toHaveBeenCalledWith([
-    {
-      op: 'set_settings',
-      key: 'display',
-      value: {
-        ...titledResult.definition.settings.display,
-        cardStyles: {
-          c1: { backgroundColor: 'rgba(22, 119, 255, 0.10)' },
-        },
-      },
-    },
-  ]);
-});
-
-test('hovering a filter scope icon highlights its target widgets on the canvas', () => {
-  const { container } = renderGrid();
-  const filterNode = container.querySelector(
-    '[data-node-id="f"]',
-  ) as HTMLElement;
-  const scopeIcon = filterNode.querySelector(
-    '[data-test="canvas-scope-source-icon"]',
-  ) as HTMLElement;
-  const c1Node = container.querySelector('[data-node-id="c1"]') as HTMLElement;
-
-  expect(c1Node.querySelector('[data-scope-highlighted="true"]')).toBeNull();
-  fireEvent.mouseEnter(scopeIcon);
-  expect(
-    c1Node.querySelector('[data-scope-highlighted="true"]'),
-  ).not.toBeNull();
-  fireEvent.mouseLeave(scopeIcon);
-  expect(c1Node.querySelector('[data-scope-highlighted="true"]')).toBeNull();
-});
-
-test('quick widget settings popover dispatches set_props preserving existing props', async () => {
-  canvas.registerWidgetRenderer('echarts', Chart);
-  canvas.registerWidgetRenderer('ag-grid-table', Chart);
-  const onApplyOps = jest.fn().mockResolvedValue(undefined);
-  const widgetResult: CanvasDefinitionResult = {
-    ...result,
-    titles: { ...result.titles, c1: 'Sales Chart', odd: 'Orders Table' },
-    widgetTypes: {
-      ...result.widgetTypes,
-      c1: 'echarts',
-      odd: 'ag-grid-table',
-    },
-    definition: {
-      ...result.definition,
-      nodes: {
-        ...result.definition.nodes,
-        c1: {
-          widgetType: 'echarts',
-          schemaVersion: 1,
-          props: {
-            chartType: 'bar',
-            chrome: { legendShow: false },
-          },
-          layout: { colSpan: 6 },
-        },
-        odd: {
-          widgetType: 'ag-grid-table',
-          schemaVersion: 1,
-          props: {
-            searchable: false,
-            density: 'compact',
-          },
-          layout: { colSpan: 12 },
-        },
-      },
-    },
-  };
-
-  const { container } = render(
-    <CanvasGrid
-      canvasId={7}
-      result={widgetResult}
-      values={emptyScopeValues()}
-      onValueChange={jest.fn()}
-      layout={layoutOf(widgetResult)}
-      editable
-      onApplyOps={onApplyOps}
-    />,
-  );
-
-  // Unsupported widget type ('test.filter') has no widget settings button.
-  const fNode = container.querySelector('[data-node-id="f"]') as HTMLElement;
-  expect(
-    fNode.querySelector('[data-test="canvas-widget-props-btn"]'),
-  ).toBeNull();
-
-  // ECharts widget: toggle Cross-filter and change numberFormat.
-  const c1Node = container.querySelector('[data-node-id="c1"]') as HTMLElement;
-  const c1PropsBtn = c1Node.querySelector(
-    '[data-test="canvas-widget-props-btn"]',
-  ) as HTMLElement;
-  fireEvent.click(c1PropsBtn);
-
-  const crossFilterSwitch = await screen.findByRole('switch', {
-    name: 'Cross-filter',
+  const rowOf = (nodeId: string) =>
+    getComputedStyle(
+      container.querySelector(`[data-node-id="${nodeId}"]`) as HTMLElement,
+    ).gridRow;
+  const grid = container.querySelectorAll(
+    '[data-test="canvas-grid-surface"]',
+  )[1] as HTMLElement;
+  Object.defineProperty(grid, 'getBoundingClientRect', {
+    value: () => ({
+      left: 0,
+      top: 0,
+      width: 1000,
+      height: 400,
+      right: 1000,
+      bottom: 400,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    }),
   });
-  fireEvent.click(crossFilterSwitch);
-  expect(onApplyOps).toHaveBeenCalledWith([
-    {
-      op: 'set_props',
-      id: 'c1',
-      props: {
-        chartType: 'bar',
-        chrome: { legendShow: false },
-        crossFilter: true,
-      },
-    },
-  ]);
 
-  const compactBtn = screen.getByRole('button', { name: '1.2k' });
-  fireEvent.click(compactBtn);
-  expect(onApplyOps).toHaveBeenCalledWith([
-    {
-      op: 'set_props',
-      id: 'c1',
-      props: {
-        chartType: 'bar',
-        chrome: { legendShow: false, numberFormat: 'compact' },
-      },
-    },
-  ]);
+  // The group is stored as four rows tall and holds one widget of one row.
+  expect(rowOf('g')).toBe('2/span 4');
 
-  // AG Grid table widget: change density to comfortable ('L').
-  const oddNode = container.querySelector(
-    '[data-node-id="odd"]',
+  const corner = container.querySelector(
+    '[data-node-id="c1"] [data-corner="se"]',
   ) as HTMLElement;
-  const oddPropsBtn = oddNode.querySelector(
-    '[data-test="canvas-widget-props-btn"]',
-  ) as HTMLElement;
-  fireEvent.click(oddPropsBtn);
+  fireEvent(
+    corner,
+    new TestPointerEvent('pointerdown', { button: 0, clientX: 0, clientY: 0 }),
+  );
+  // Six rows taller than it was: a row is 40px with a 16px gap.
+  fireEvent(
+    corner,
+    new TestPointerEvent('pointermove', { clientX: 0, clientY: 56 * 6 }),
+  );
 
-  const largeBtn = await screen.findByRole('button', { name: 'L' });
-  fireEvent.click(largeBtn);
-  expect(onApplyOps).toHaveBeenCalledWith([
-    {
-      op: 'set_props',
-      id: 'odd',
-      props: {
-        searchable: false,
-        density: 'comfortable',
-      },
-    },
-  ]);
+  // Seven rows of content plus the row the group keeps for its own title: it
+  // has made room rather than letting the widget out of its box.
+  expect(rowOf('g')).toBe('2/span 8');
+  // And what sits below the group is pushed clear of it.
+  expect(rowOf('lost')).toBe('10/span 1');
 });
 
-test('scope source filter icon tooltip lists target widget names', async () => {
-  const titledResult: CanvasDefinitionResult = {
-    ...result,
-    titles: { ...result.titles, c1: 'Revenue Chart' },
+/**
+ * Real containers, each carrying chrome of its own: a titled group holding a
+ * titled group, an untitled group, and tabs. Placed explicitly, with layouts
+ * that match, so fitting them changes nothing.
+ */
+const containers = (
+  changes: DraftChange[],
+  { rowUnit = 40, gap = 16 }: { rowUnit?: number; gap?: number } = {},
+): CanvasDefinitionResult => {
+  const inline = (
+    widgetType: string,
+    props: Record<string, unknown>,
+    children?: string[],
+  ) => ({ widgetType, schemaVersion: 1, props, layout: {}, children });
+  const placements = {
+    titled: { col: 1, row: 1, colSpan: 24, rowSpan: 5 },
+    inner: { col: 1, row: 1, colSpan: 12, rowSpan: 3 },
+    leaf: { col: 1, row: 1, colSpan: 6, rowSpan: 1 },
+    bare: { col: 1, row: 6, colSpan: 24, rowSpan: 3 },
+    loose: { col: 1, row: 1, colSpan: 6, rowSpan: 1 },
+    tabbed: { col: 1, row: 9, colSpan: 24, rowSpan: 4 },
   };
-  const { container } = render(
-    <CanvasGrid
-      canvasId={7}
-      result={titledResult}
-      values={emptyScopeValues()}
-      onValueChange={jest.fn()}
-      layout={layoutOf(titledResult)}
-    />,
-  );
-  const filterNode = container.querySelector(
-    '[data-node-id="f"]',
-  ) as HTMLElement;
-  const icon = filterNode.querySelector(
-    '[data-test="canvas-scope-source-icon"]',
-  ) as HTMLElement;
-  fireEvent.mouseOver(icon);
+  return {
+    version: 1,
+    revision: 1,
+    definition: {
+      version: 1,
+      root: {
+        layout: { columns: 24, gap, rowUnit },
+        children: ['titled', 'bare', 'tabbed'],
+      },
+      nodes: {
+        titled: inline('group', { title: 'Key numbers' }, ['inner']),
+        inner: inline('group', { title: 'Inner' }, ['leaf']),
+        leaf: inline('test.chart', { title: 'Leaf' }),
+        bare: inline('group', {}, ['loose']),
+        loose: inline('test.chart', { title: 'Loose' }),
+        tabbed: inline('tabs', {}, ['first']),
+        first: inline('tab', { title: 'First' }, []),
+      },
+      interactions: { filters: {}, crossFilters: {}, customizations: {} },
+      settings,
+    },
+    filterScopes: {},
+    crossFilterScopes: {},
+    customizationScopes: {},
+    eventScopes: {},
+    placements,
+    layouts: placements,
+    childOrder: {
+      root: ['titled', 'bare', 'tabbed'],
+      titled: ['inner'],
+      inner: ['leaf'],
+      bare: ['loose'],
+      first: [],
+    },
+    widgetTypes: {
+      titled: 'group',
+      inner: 'group',
+      leaf: 'test.chart',
+      bare: 'group',
+      loose: 'test.chart',
+      tabbed: 'tabs',
+      first: 'tab',
+    },
+    gridColumns: { titled: 24, inner: 12, bare: 24, first: 24 },
+    chromeRows: { titled: 1, inner: 1, bare: 1, tabbed: 1 },
+    layoutConstraints: {},
+    canEdit: true,
+    changes,
+  };
+};
 
-  expect(await screen.findByText('Affects 1 widget(s):')).toBeInTheDocument();
-  expect(await screen.findByText('• Revenue Chart')).toBeInTheDocument();
+const renderContainers = (...args: Parameters<typeof containers>) =>
+  renderGrid(
+    emptyScopeValues(),
+    jest.fn(),
+    containers(...args),
+    jest.fn(),
+    true,
+  );
+
+test('a titled group wears its mark over its box, not in its title strip', () => {
+  // The mark is the surface's: the group's own chrome knows nothing of it,
+  // and no row is added above the group for it either.
+  const { container } = renderContainers([
+    { kind: 'edited', nodeId: 'titled', by: 'ai' },
+  ]);
+  const content = contentOf(container, 'titled');
+  const mark = markOf(container, 'titled') as HTMLElement;
+
+  expect(mark).toHaveTextContent('Edited');
+  expect(mark).toBeVisible();
+  expect(content).not.toContainElement(mark);
+  expect(content.children).toHaveLength(1);
+  expect(content.firstElementChild?.tagName).toBe('SECTION');
+  const [strip] = within(content).getAllByRole('heading');
+  expect(strip).toHaveTextContent('Key numbers');
+  expect(strip).not.toContainElement(mark);
 });
 
-test('untitled widget in edit mode floats quick actions without adding a title row', () => {
-  const { container } = render(
-    <CanvasGrid
-      canvasId={7}
-      result={result}
-      values={emptyScopeValues()}
-      onValueChange={jest.fn()}
-      layout={layoutOf(result)}
-      editable
-      onApplyOps={jest.fn()}
-    />,
+test('tabs wear their mark over their box, not in the tab bar', () => {
+  const { container } = renderContainers([
+    { kind: 'new', nodeId: 'tabbed', by: 'ai' },
+  ]);
+  const content = contentOf(container, 'tabbed');
+  const mark = markOf(container, 'tabbed') as HTMLElement;
+
+  expect(mark).toHaveTextContent('New');
+  expect(content.children).toHaveLength(1);
+  expect(content.firstElementChild).toHaveClass('ant-tabs');
+  expect(content).not.toContainElement(mark);
+  expect(content.querySelector('.ant-tabs-extra-content')).toBeNull();
+});
+
+test('an untitled group takes no row for its mark', () => {
+  const { container } = renderContainers([
+    { kind: 'new', nodeId: 'bare', by: 'ai' },
+  ]);
+  const content = contentOf(container, 'bare');
+
+  expect(markOf(container, 'bare')).toHaveTextContent('New');
+  expect(content.children).toHaveLength(1);
+  expect(content.firstElementChild?.tagName).toBe('SECTION');
+});
+
+test("a group's mark stays with that group, not the groups inside it", () => {
+  const outer = renderContainers([
+    { kind: 'edited', nodeId: 'titled', by: 'ai' },
+  ]);
+
+  expect(screen.getAllByTestId('canvas-widget-mark')).toHaveLength(1);
+  expect(markOf(outer.container, 'titled')).toBeDefined();
+  expect(markOf(outer.container, 'inner')).toBeUndefined();
+  outer.unmount();
+
+  const inner = renderContainers([{ kind: 'new', nodeId: 'inner', by: 'ai' }]);
+
+  expect(screen.getAllByTestId('canvas-widget-mark')).toHaveLength(1);
+  expect(markOf(inner.container, 'inner')).toHaveTextContent('New');
+  expect(markOf(inner.container, 'titled')).toBeUndefined();
+});
+
+test('a canvas at rest shows the marks of its containers too', () => {
+  const { container } = renderGrid(
+    emptyScopeValues(),
+    jest.fn(),
+    containers([{ kind: 'edited', nodeId: 'titled', by: 'ai' }]),
+    jest.fn(),
+    false,
   );
-  const filterNode = container.querySelector(
-    '[data-node-id="f"]',
-  ) as HTMLElement;
+
+  expect(markOf(container, 'titled')).toBeVisible();
   expect(
-    filterNode.querySelector('[data-test="canvas-widget-title-row"]'),
+    container.querySelector('[data-test="canvas-remove-handle"]'),
   ).toBeNull();
+});
+
+test("an extension's own group is marked like the built-in one", () => {
+  // It replaces the built-in renderer and knows nothing of the mark, which
+  // is why the mark is never handed to a renderer to draw.
+  const override = registerWidgetRenderer('group', ({ renderGrid }) => (
+    <section aria-label="custom group">{renderGrid()}</section>
+  ));
+  try {
+    const { container } = renderContainers([
+      { kind: 'moved', nodeId: 'titled', by: 'user' },
+    ]);
+
+    expect(markOf(container, 'titled')).toHaveTextContent('Moved');
+    expect(contentOf(container, 'titled').children).toHaveLength(1);
+  } finally {
+    // Disposing removes the type outright rather than restoring the built-in,
+    // so put it back for anything that runs after this.
+    override.dispose();
+    registerWidgetRenderer('group', BUILTIN_RENDERERS.group);
+  }
+});
+
+test('a titled group at other metrics keeps its title in the row the server keeps', () => {
+  // The strip is one row of the grid, gap included -- here 24 + 8.
+  const { container } = renderContainers(
+    [{ kind: 'edited', nodeId: 'titled', by: 'ai' }],
+    { rowUnit: 24, gap: 8 },
+  );
+  const [strip] = within(contentOf(container, 'titled')).getAllByRole(
+    'heading',
+  );
+
+  expect(getComputedStyle(strip).height).toContain('var(--canvas-chrome-rows');
   expect(
-    filterNode.querySelector('[data-test="canvas-widget-style-btn"]'),
-  ).not.toBeNull();
+    getComputedStyle(
+      container.querySelector(
+        '[data-test="canvas-grid-surface"]',
+      ) as HTMLElement,
+    ).getPropertyValue('--canvas-chrome-rows'),
+  ).toBe('32px');
 });

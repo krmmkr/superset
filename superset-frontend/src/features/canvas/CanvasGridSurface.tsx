@@ -48,9 +48,23 @@ import {
   useRef,
   useState,
 } from 'react';
-import { css, styled, useTheme } from '@apache-superset/core/theme';
+import {
+  css,
+  styled,
+  SupersetTheme,
+  useTheme,
+} from '@apache-superset/core/theme';
 import { t } from '@apache-superset/core/translation';
-import { Icons } from '@superset-ui/core/components';
+import { addAlpha } from '@superset-ui/core';
+import { Icons, Tag } from '@superset-ui/core/components';
+import { MARKS } from './changeMarks';
+import type {
+  DraftChange,
+  GestureKind,
+  GridLayout,
+  GridPlacement,
+  SpanConstraints,
+} from './types';
 import {
   columnWidth,
   exactDelta,
@@ -66,7 +80,7 @@ import {
   resizedPlacement,
   samePlacement,
 } from './gridGeometry';
-import { insertIndex, resolveGrid } from './resolveGrid';
+import { insertIndex, resolveGrid, withRoom } from './resolveGrid';
 import {
   type Aim,
   changesAnything,
@@ -74,15 +88,10 @@ import {
   type GridState,
   resolve,
 } from './dragStates';
+import type { LayoutGesture } from './useCanvasLayout';
 import { useCanvasDrag } from './useCanvasDrag';
-import { CanvasWidgetChromeContext } from './widgetChrome';
+import { CanvasWidgetChromeContext, CARD_PADDING_UNITS } from './widgetChrome';
 import { useCanvasSelection } from './useCanvasSelection';
-import type {
-  GestureKind,
-  GridLayout,
-  GridPlacement,
-  SpanConstraints,
-} from './types';
 
 interface Gesture {
   nodeId: string;
@@ -427,8 +436,23 @@ const Interactive = styled.div<{
   ${({ theme, showBounds, $destination, $editable }) => css`
     height: 100%;
     position: relative;
-    border-radius: ${theme.borderRadiusLG}px;
-    transition: box-shadow ${theme.motionDurationMid};
+    border-radius: ${theme.borderRadius}px;
+
+    /*
+     * The widget's frame: 2 units outside its box, in the grid's gap, so it
+     * doesn't sit on the content's edge. A box of its own rather than an
+     * outline with an offset, which would round its corners by the offset too
+     * and leave the square resize corners off its curve.
+     */
+    &::before {
+      content: '';
+      position: absolute;
+      inset: -${theme.sizeUnit * 2}px;
+      border: 1px solid transparent;
+      border-radius: ${theme.borderRadius}px;
+      pointer-events: none;
+      transition: border-color ${theme.motionDurationMid};
+    }
 
     ${
       showBounds &&
@@ -443,11 +467,13 @@ const Interactive = styled.div<{
        * this go" and "where is it going" are different questions, and the
        * second one has one answer.
        */
-        box-shadow: ${
-          $destination
-            ? `inset 0 0 0 2px ${theme.colorPrimary}`
-            : `inset 0 0 0 1px ${theme.colorBorderSecondary}`
-        };
+        &::before {
+          border: ${
+            $destination
+              ? `2px solid ${theme.colorPrimary}`
+              : `1px solid ${theme.colorBorder}`
+          };
+        }
       `
     }
 
@@ -481,13 +507,15 @@ const Interactive = styled.div<{
       transition: opacity ${theme.motionDurationMid};
     }
 
+    /* Borderless widgets (a metric tile, say) otherwise give no clue which
+       widget the handles belong to. Primary rather than a border grey, which
+       all but vanishes against a light page. Only while editing: there are no
+       handles on a published canvas, so nothing for the frame to explain. */
     ${
       $editable &&
       css`
-        &:hover:not(:has(.canvas-interactive:hover)) {
-          /* Inset ring keeps all four edges crisp without clipping at
-             container boundaries. */
-          box-shadow: inset 0 0 0 1px ${theme.colorBorder};
+        &:hover:not(:has(.canvas-interactive:hover))::before {
+          border-color: ${theme.colorPrimaryBorderHover};
         }
       `
     }
@@ -509,6 +537,17 @@ const Interactive = styled.div<{
     & > .canvas-chrome:focus-within,
     & > .canvas-chrome:has(.ant-dropdown-open) {
       opacity: 1;
+    }
+
+    /* None of it while editing: the menu is for reading a widget (its query,
+       say), and in a plan the top right belongs to the remove button. */
+    ${
+      $editable &&
+      css`
+        & > .canvas-chrome {
+          display: none;
+        }
+      `
     }
   `}
 `;
@@ -538,45 +577,28 @@ const handleOffset = (
 /**
  * Whether a widget's handles have a container's handles to clear.
  *
- * Only the child sitting under them does. A container's grip is at the top
- * left of its box, and a bare container's box begins where its first row of
- * children does -- so a child in that row, starting at the container's first
- * column, would paint over it and make the container ungrabbable. Every other
- * child has nothing to clear, and stepping it down would strand its handles in
- * the middle of the widget for no reason.
- *
- * Only the grip, because only the grip is on that side: a widget's own
- * controls and its remove button are on the right, and containers render
- * neither.
+ * Only the child sitting under them does. A container's handles are in the
+ * top right of its box, and a bare container's box begins where its first
+ * row of children does and ends at its last column -- so a child in that
+ * row, reaching the container's last column, would paint over them and make
+ * the container ungrabbable. Every other child has nothing to clear, and
+ * stepping it anyway would strand its handles for no reason.
  *
  * `chromeAbove` says the container draws something of its own over that strip,
  * such as a group's title. Its handles then sit in that chrome rather than on
- * its first row, so no child has anything to clear and none steps down.
+ * its first row, so no child has anything to clear.
  */
 export const stepsAside = (
   depth: number,
-  placement: { row: number; col: number } | undefined,
+  placement: { row: number; col: number; colSpan: number } | undefined,
+  columns: number,
   chromeAbove = false,
 ): boolean =>
   !chromeAbove &&
   depth > 0 &&
   placement !== undefined &&
   placement.row === 1 &&
-  placement.col === 1;
-
-/**
- * Where a widget's top-right controls sit: the grip, and the menu beside it.
- *
- * Flush with the top unless they have a container's to clear, in which case
- * they step down far enough to leave a whole handle's worth of room.
- */
-export const handleTop = (
-  sizeUnit: number,
-  depth: number,
-  extent: number,
-  stepped = true,
-): number =>
-  depth === 0 || !stepped ? 0 : handleOffset(sizeUnit, depth, extent);
+  placement.col + placement.colSpan - 1 === columns;
 
 /**
  * The widget itself, kept inside the cells it was given.
@@ -587,9 +609,11 @@ export const handleTop = (
  * while the content scrolls behind them.
  */
 const Content = styled.div<{ editable: boolean; overflow: string }>`
-  ${({ editable, overflow }) => css`
+  ${({ theme, editable, overflow }) => css`
     height: 100%;
     overflow: ${overflow};
+    /* A child's hover outline and selection sit 2 units outside its box. */
+    overflow-clip-margin: ${theme.sizeUnit * 2}px;
     /*
      * A stacking context of its own, so a widget's internal layering stays
      * inside it rather than competing with the canvas. An antd table's
@@ -656,10 +680,10 @@ const Chrome = styled.div<{ offset: number }>`
       top: ${offset}px;
       /*
        * Clear of the widget's right edge, where both the resize handle and a
-       * scrollbar live. See WithQuery, which uses the same inset when it
-       * renders in place.
+       * scrollbar live, and level with the grip's inset on the left. See
+       * WithQuery, which uses the same inset when it renders in place.
        */
-      right: ${theme.sizeUnit * 5}px;
+      right: ${theme.sizeUnit * 4}px;
       pointer-events: auto;
     }
   `}
@@ -678,7 +702,9 @@ const Chrome = styled.div<{ offset: number }>`
  */
 export const overflowFor = (container: boolean, dragging: boolean): string => {
   if (!container) return 'auto';
-  return dragging ? 'visible' : 'hidden';
+  // Clipped rather than hidden, so the clip margin below can leave its
+  // children's outlines room in the gap around them.
+  return dragging ? 'visible' : 'clip';
 };
 
 /**
@@ -703,7 +729,11 @@ function WidgetBody({
   const [chrome, setChrome] = useState<HTMLDivElement | null>(null);
   return (
     <>
-      <Content editable={editable} overflow={overflow}>
+      <Content
+        className="canvas-content"
+        editable={editable}
+        overflow={overflow}
+      >
         <CanvasWidgetChromeContext.Provider value={chrome}>
           {children}
         </CanvasWidgetChromeContext.Provider>
@@ -725,7 +755,8 @@ function WidgetBody({
 const Selected = styled.div<{ depth: number }>`
   ${({ theme, depth }) => css`
     position: absolute;
-    inset: 0;
+    /* On the hover outline's line, out in the grid's gap. */
+    inset: -${theme.sizeUnit * 2}px;
     pointer-events: none;
     border-radius: ${theme.borderRadius}px;
     box-shadow: inset 0 0 0 2px ${theme.colorPrimary};
@@ -743,22 +774,68 @@ const Selected = styled.div<{ depth: number }>`
  * on the way to it would be too easy to hit. No confirmation, because the
  * change is only in the draft and Undo in the banner reverses it.
  */
-const Remove = styled.button<{ depth: number; offset: number }>`
-  ${({ theme, depth, offset }) => css`
-    position: absolute;
-    top: ${offset}px;
-    z-index: ${3 + depth};
-    /* Left of the widget's own controls, which are 8 units wide at 5. */
-    right: ${theme.sizeUnit * 13}px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: ${theme.sizeUnit * 8}px;
-    height: ${theme.sizeUnit * 8}px;
-    padding: 0;
-    border: none;
-    background: none;
-    color: ${theme.colorTextSecondary};
+/**
+ * The handles: a cluster in the widget's top-right corner, where nothing of
+ * the widget's is while editing. Each is HANDLE_SIZE_UNITS square, centred on
+ * a title row HANDLE_ROW_UNITS tall; the remove button sits
+ * HANDLE_INSET_UNITS in from the right edge, the grip a HANDLE_GAP_UNITS gap
+ * left of it, and the change mark left of both.
+ */
+const HANDLE_SIZE_UNITS = 6;
+const HANDLE_INSET_UNITS = 4;
+const HANDLE_GAP_UNITS = 1;
+const HANDLE_ROW_UNITS = 8;
+const GRIP_RIGHT_UNITS =
+  HANDLE_INSET_UNITS + HANDLE_SIZE_UNITS + HANDLE_GAP_UNITS;
+const MARK_RIGHT_UNITS = GRIP_RIGHT_UNITS + HANDLE_SIZE_UNITS + 2;
+/** How far a child's cluster moves left of its container's; see stepsAside. */
+const HANDLE_STEP_UNITS = 2 * (HANDLE_SIZE_UNITS + HANDLE_GAP_UNITS);
+
+/**
+ * The backdrop every handle sits on. The handles float over the widget's
+ * title row, which reserves no room for them, so each one carries a pill of
+ * the page's elevated surface -- just short of opaque -- to read against
+ * whatever is under it without hiding it.
+ */
+const pill = (theme: SupersetTheme) => css`
+  background: ${addAlpha(theme.colorBgElevated, 0.9)};
+  border-radius: ${theme.borderRadiusSM}px;
+  box-shadow: ${theme.boxShadowTertiary};
+`;
+
+/**
+ * What the grip and the remove button share; `shift` is the step-aside and
+ * `rowTop` where the title row the handles centre on starts.
+ */
+const handle = (
+  theme: SupersetTheme,
+  depth: number,
+  right: number,
+  rowTop: number,
+) => css`
+  position: absolute;
+  top: ${
+    rowTop + (theme.sizeUnit * (HANDLE_ROW_UNITS - HANDLE_SIZE_UNITS)) / 2
+  }px;
+  right: ${right}px;
+  /* Deeper handles above shallower ones: the innermost wins a shared spot. */
+  z-index: ${3 + depth};
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: ${theme.sizeUnit * HANDLE_SIZE_UNITS}px;
+  height: ${theme.sizeUnit * HANDLE_SIZE_UNITS}px;
+  padding: 0;
+  border: none;
+  ${pill(theme)}
+  color: ${theme.colorTextSecondary};
+`;
+
+type HandleProps = { depth: number; shift: number; rowTop: number };
+
+const Remove = styled.button<HandleProps>`
+  ${({ theme, depth, shift, rowTop }) => css`
+    ${handle(theme, depth, theme.sizeUnit * HANDLE_INSET_UNITS + shift, rowTop)}
     cursor: pointer;
 
     &:hover {
@@ -767,35 +844,48 @@ const Remove = styled.button<{ depth: number; offset: number }>`
   `}
 `;
 
-const Grip = styled.button<{ depth: number; offset: number }>`
-  ${({ theme, depth, offset }) => css`
-    position: absolute;
-    /* Flush with the top, beside the widget's own controls and the resize
-       corners, unless it has a container's grip to clear; see stepsAside. */
-    top: ${offset}px;
-    /* Deeper handles above shallower ones: the innermost wins a shared spot. */
-    z-index: ${3 + depth};
-    /*
-     * Right of the north-west resize corner, which is 4 units at the corner.
-     * Nothing else lives on this side: a widget's own controls and its remove
-     * button are both on the right, so the grip only has the corner to clear.
-     */
-    left: ${theme.sizeUnit * 4}px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    /* The same box as the controls button beside it, so the two line up. */
-    width: ${theme.sizeUnit * 8}px;
-    height: ${theme.sizeUnit * 8}px;
-    padding: 0;
-    border: none;
-    background: none;
-    color: ${theme.colorTextSecondary};
+const Grip = styled.button<HandleProps>`
+  ${({ theme, depth, shift, rowTop }) => css`
+    ${handle(theme, depth, theme.sizeUnit * GRIP_RIGHT_UNITS + shift, rowTop)}
     cursor: grab;
     touch-action: none;
 
     &:active {
       cursor: grabbing;
+    }
+  `}
+`;
+
+/**
+ * What just happened to a widget in the draft: its change mark, left of the
+ * handles in the widget's top right. Always shown, unlike the handles: the
+ * marks are what a reader of a draft scans for. It takes no presses, so the
+ * widget under it still does.
+ */
+const Mark = styled.div<HandleProps>`
+  ${({ theme, depth, shift, rowTop }) => css`
+    position: absolute;
+    top: ${rowTop}px;
+    right: ${theme.sizeUnit * MARK_RIGHT_UNITS + shift}px;
+    /* Under the handles: a hovered child's grip or remove button wins. */
+    z-index: ${2 + depth};
+    display: flex;
+    align-items: center;
+    height: ${theme.sizeUnit * HANDLE_ROW_UNITS}px;
+    pointer-events: none;
+
+    .ant-tag {
+      margin: 0;
+      ${pill(theme)}
+    }
+
+    /* Status text dark enough to read on the pill. */
+    .ant-tag-success {
+      color: ${theme.colorSuccessTextActive};
+    }
+
+    .ant-tag-processing {
+      color: ${theme.colorInfoTextActive};
     }
   `}
 `;
@@ -821,8 +911,10 @@ const ResizeCorner = styled.button<{
      * first and last child's, and the container's handles paint later, so
      * sharing the pixel would make the child's corner unreachable.
      */
+    // Out on the outline, which sits 2 units outside the box.
     const inset =
-      depth === 0 ? 0 : handleOffset(theme.sizeUnit, depth - 1, extent);
+      (depth === 0 ? 0 : handleOffset(theme.sizeUnit, depth - 1, extent)) -
+      theme.sizeUnit * 2;
     return css`
       position: absolute;
       ${west ? 'left' : 'right'}: ${inset}px;
@@ -836,12 +928,13 @@ const ResizeCorner = styled.button<{
       cursor: ${west === north ? 'nwse-resize' : 'nesw-resize'};
       touch-action: none;
 
-      /* A two-line corner, the conventional resize affordance. */
+      /* A two-line corner, the conventional resize affordance, laid on the
+         corner of the widget's frame. */
       &::after {
         content: '';
         position: absolute;
-        ${west ? 'left' : 'right'}: ${theme.sizeUnit / 2}px;
-        ${north ? 'top' : 'bottom'}: ${theme.sizeUnit / 2}px;
+        ${west ? 'left' : 'right'}: 0;
+        ${north ? 'top' : 'bottom'}: 0;
         width: ${theme.sizeUnit * 2}px;
         height: ${theme.sizeUnit * 2}px;
         border-${west ? 'left' : 'right'}: 2px solid ${theme.colorIcon};
@@ -896,13 +989,26 @@ export interface CanvasGridSurfaceProps {
    * such as a title; see `stepsAside`.
    */
   chromeAbove?: boolean;
+  /**
+   * Rows this grid's own container keeps above it for its chrome, as the
+   * server reserves them. Nought for the root, which has no container.
+   */
+  chromeRows?: number;
   /** The container this grid lays out; the root grid's own id for the root. */
   parentId: string;
   /** Whether a child holds a grid of its own, and so is bounded, not scrolled. */
   isContainer?: (nodeId: string) => boolean;
+  /** Whether a child sits on a padded card, whose title row the handles join. */
+  isCard?: (nodeId: string) => boolean;
   /** What to call a widget out loud, for the selection's accessible name. */
   labelOf?: (nodeId: string) => string;
-  onPlace: (nodeId: string, placement: GridPlacement) => void;
+  /** Each changed widget's change in the draft, for its mark. */
+  marks?: Record<string, DraftChange['kind']>;
+  onPlace: (
+    nodeId: string,
+    placement: GridPlacement,
+    gesture?: LayoutGesture,
+  ) => void;
   /**
    * Persist two widgets exchanging places, which is what a drop landing
    * squarely on one widget does.
@@ -912,6 +1018,7 @@ export interface CanvasGridSurfaceProps {
     placement: GridPlacement,
     partnerId: string,
     partnerPlacement: GridPlacement,
+    gesture?: LayoutGesture,
   ) => void;
   /**
    * Persist a widget dragged into this grid from another one. `index` is
@@ -924,6 +1031,7 @@ export interface CanvasGridSurfaceProps {
     parent: string,
     index: number,
     placement: GridPlacement,
+    gesture?: LayoutGesture,
   ) => void;
   renderNode: (nodeId: string) => ReactNode;
 }
@@ -939,14 +1047,17 @@ export default function CanvasGridSurface({
   editable,
   depth,
   chromeAbove = false,
+  chromeRows = 0,
   parentId,
   isContainer = () => false,
+  isCard = () => false,
   labelOf = nodeId => nodeId,
   onPlace,
   onSwap,
   onMove,
   onRemove,
   renderNode,
+  marks,
 }: CanvasGridSurfaceProps) {
   const theme = useTheme();
   const drag = useCanvasDrag();
@@ -962,13 +1073,16 @@ export default function CanvasGridSurface({
   const snapshot = useCallback(() => contents.current, []);
   useEffect(() => {
     if (!gridNode) return undefined;
+    const node = gridNode.closest<HTMLElement>('[data-test="canvas-node"]');
+    // A tab has no grid item: its box is its pane, not the whole Tabs widget,
+    // and a hidden pane measures as nothing so drops land in the visible one.
+    const pane = gridNode.closest<HTMLElement>('[role="tabpanel"]');
     return drag.register({
       parentId,
       element: gridNode,
       // The container this grid fills, whose box is the whole of what counts
       // as "inside" it. The root grid has no container and is its own.
-      bounds:
-        gridNode.closest<HTMLElement>('[data-test="canvas-node"]') ?? gridNode,
+      bounds: (pane && node?.contains(pane) ? pane : node) ?? gridNode,
       columns,
       gap,
       rowUnit,
@@ -1038,7 +1152,7 @@ export default function CanvasGridSurface({
         index: insertIndex(resolved, placement),
       };
     },
-    [drag, parentId],
+    [columns, drag, parentId],
   );
 
   /**
@@ -1053,6 +1167,16 @@ export default function CanvasGridSurface({
       : { left: gesture.startLeft, top: gesture.startTop };
   }, []);
   const [gesture, setGesture] = useState<Gesture>();
+  /*
+   * The widgets themselves, rendered once per set of children. A gesture
+   * re-renders this grid on every pointer move, but only where the widgets
+   * sit changes; handing React the same elements lets it skip every chart and
+   * table inside them, which is most of the work.
+   */
+  const rendered = useMemo(
+    () => new Map(childIds.map(childId => [childId, renderNode(childId)])),
+    [childIds, renderNode],
+  );
   // The handlers read the gesture directly, so committing never runs as a
   // side effect inside a state updater.
   const live = useRef<Gesture>();
@@ -1139,6 +1263,14 @@ export default function CanvasGridSurface({
       snap: GridPlacement | undefined,
       aim: Aim,
       held?: string,
+      // Last on purpose: `held` is positional at the release call site, and
+      // slipping a parameter in ahead of it silently binds the held candidate
+      // to the wrong name -- which is the preview/commit disagreement the
+      // comment below exists to rule out.
+      //
+      // A keyboard nudge reaches this through the same path as a drop, so
+      // without it the nudge would be reported as a drag.
+      via: 'pointer' | 'keyboard' = 'pointer',
     ) => {
       const placement = placements[nodeId];
       if (!snap || !placement) return;
@@ -1156,6 +1288,10 @@ export default function CanvasGridSurface({
       // where the widget already sits.
       if (!chosen || !changesAnything(chosen, origin, placement)) return;
       const { drop } = chosen;
+      // The surface calls a pointer drag a "move"; the event says "drag", so
+      // it cannot be confused with the `move` operation.
+      const gesture: LayoutGesture =
+        via === 'keyboard' ? 'keyboard' : kind === 'resize' ? 'resize' : 'drag';
       if (drop.kind === 'swap' && drop.partner) {
         // Both halves of the exchange, where the grid settled them -- so the
         // drop holds still instead of jumping while the write is in flight.
@@ -1164,10 +1300,11 @@ export default function CanvasGridSurface({
           chosen.placements[nodeId],
           drop.partner,
           chosen.placements[drop.partner],
+          gesture,
         );
         return;
       }
-      onPlace(nodeId, drop.target);
+      onPlace(nodeId, drop.target, gesture);
     },
     [onPlace, onSwap, placements, gridState],
   );
@@ -1359,7 +1496,13 @@ export default function CanvasGridSurface({
       if (landed) {
         // It left its container, which the server takes as a different
         // operation: the layout alone cannot say where a widget now lives.
-        onMove(landed.nodeId, landed.parentId, landed.index, landed.placement);
+        onMove(
+          landed.nodeId,
+          landed.parentId,
+          landed.index,
+          landed.placement,
+          'drag',
+        );
         return;
       }
       const at = originOf(current);
@@ -1419,6 +1562,7 @@ export default function CanvasGridSurface({
   // so its up and cancel events never fire. Without this the gesture would
   // persist, leaving the drop preview on screen and -- because only one
   // gesture may be live at a time -- blocking every later drag and resize.
+  const { setLanding, release } = drag;
   useEffect(() => {
     const { current } = live;
     if (!current) return;
@@ -1431,8 +1575,10 @@ export default function CanvasGridSurface({
       !childIds.includes(current.nodeId)
     ) {
       update(undefined);
+      setLanding(undefined);
+      release();
     }
-  }, [editable, placements, childIds, update]);
+  }, [editable, placements, childIds, update, setLanding, release]);
 
   /**
    * One cell of movement or resizing, as a key press asks for it.
@@ -1464,7 +1610,15 @@ export default function CanvasGridSurface({
       // there is no fraction for the readings to be told apart by, and a
       // nudge onto a neighbour's own slot trades places with it just as a
       // drop there does.
-      commit(nodeId, kind, placement, target, aimAt(target, 0, 0));
+      commit(
+        nodeId,
+        kind,
+        placement,
+        target,
+        aimAt(target, 0, 0),
+        undefined,
+        'keyboard',
+      );
     },
     [placements, commit, columns, constraints, aimAt],
   );
@@ -1617,8 +1771,48 @@ export default function CanvasGridSurface({
         without.map((id, index) => [id, resolved[index]]),
       );
     }
-    return choice?.placements ?? placements;
+    if (choice) return choice.placements;
+    // No gesture of this grid's own -- one runs at a time, so a gesture
+    // inside one of these containers is not this grid's. That container can
+    // still have come to need more room than it is stored as holding.
+    return (
+      withRoom(childIds, layouts, placements, columns, drag.extents) ??
+      placements
+    );
   })();
+
+  /*
+   * How tall this grid's container has to be to hold what the gesture has
+   * done to it, while the gesture is still running.
+   *
+   * The container is grown to fit on the write (`_fit`), and the client
+   * mirrors that from the stored layouts -- neither of which a live gesture
+   * has reached. So resizing a widget inside a group pushed its siblings past
+   * the group's bottom edge, and a container does not clip mid-gesture, so
+   * they were drawn over whatever came after it until the drop put it right.
+   *
+   * Reported rather than applied here: the grid that draws this one's
+   * container is a different grid, and only this one knows what it now needs.
+   */
+  //
+  // The root grid is left out. Nothing reads its extent -- it is nobody's
+  // child, so no grid ever looks it up -- and reporting one would put a
+  // number into shared state on every move of every drag, re-rendering every
+  // grid for an answer none of them wants. No test can see the difference,
+  // which is why it is written down here.
+  const needed =
+    gesture?.armed && depth > 0
+      ? Object.values(shown).reduce(
+          (tallest, rect) => Math.max(tallest, rect.row + rect.rowSpan - 1),
+          0,
+        )
+      : 0;
+  const { setExtent } = drag;
+  useEffect(() => {
+    if (needed === 0) return undefined;
+    setExtent(parentId, needed + chromeRows);
+    return () => setExtent(parentId, undefined);
+  }, [setExtent, parentId, needed, chromeRows]);
 
   return (
     <Grid
@@ -1656,16 +1850,17 @@ export default function CanvasGridSurface({
       )}
       {/* Its own drag, as long as it has not wandered off to another grid. */}
       {!leaving &&
-        preview &&
+        choice &&
         gesture &&
         gesture.kind === 'move' &&
-        !samePlacement(preview, gesture.origin) && (
+        !samePlacement(choice.drop.target, gesture.origin) && (
           <DropPreview
-            // The chosen reading, not the cell the pointer rounds to: with a
-            // neighbouring cell in play they can differ, and an outline that
-            // showed the rounding would be marking somewhere the drop is not
-            // going to go.
-            placement={choice?.rect ?? preview}
+            // The chosen reading throughout -- whether to draw the outline as
+            // well as where. Asked of the cell the pointer rounds to instead,
+            // a hand resting on a boundary blinked it in and out: the
+            // rounding flips either side of the line while the reading
+            // stickiness holds does not.
+            placement={choice.rect}
             data-test="canvas-drop-preview"
           />
         )}
@@ -1686,16 +1881,19 @@ export default function CanvasGridSurface({
         const extent = placed
           ? placed.rowSpan * rowUnit + (placed.rowSpan - 1) * gap
           : 0;
-        // One answer for the grip and the controls beside it, so the row
-        // stays a row.
-        const handlesTop = handleTop(
-          theme.sizeUnit,
-          depth,
-          extent,
-          stepsAside(depth, placed, chromeAbove),
-        );
+        // The handles stay in one row along the top. A child whose top-right
+        // corner is its container's moves its cluster left of the container's
+        // rather than sharing the spot.
+        // On a card the row is the card's title row, inside its padding.
+        const handlesTop = isCard(childId)
+          ? theme.sizeUnit * (CARD_PADDING_UNITS - 1)
+          : 0;
+        const handleShift = stepsAside(depth, placed, columns, chromeAbove)
+          ? theme.sizeUnit * HANDLE_STEP_UNITS * depth
+          : 0;
         const selectable = editable && Boolean(placements[childId]);
         const selected = selection.selectedId === childId;
+        const mark = marks?.[childId];
         // The container this drag would land in. Its own box, not the grid
         // inside it: the box is what the drop is tested against, and a
         // group's grid is that box less the title above it.
@@ -1713,8 +1911,8 @@ export default function CanvasGridSurface({
             <Interactive
               className="canvas-interactive"
               showBounds={drag.dragging}
-              $destination={destination}
               $editable={editable}
+              $destination={destination}
               data-destination={destination ? 'true' : undefined}
               {...(selectable
                 ? {
@@ -1741,14 +1939,22 @@ export default function CanvasGridSurface({
                 offset={handlesTop}
                 overflow={overflowFor(isContainer(childId), drag.dragging)}
               >
-                {renderNode(childId)}
+                {rendered.get(childId)}
               </WidgetBody>
+              {mark && mark !== 'removed' && (
+                <Mark depth={depth} shift={handleShift} rowTop={handlesTop}>
+                  <Tag color={MARKS[mark].color} data-test="canvas-widget-mark">
+                    {MARKS[mark].label()}
+                  </Tag>
+                </Mark>
+              )}
               {editable && placements[childId] && (
                 <>
                   <Grip
                     type="button"
                     depth={depth}
-                    offset={handlesTop}
+                    shift={handleShift}
+                    rowTop={handlesTop}
                     className="canvas-handle"
                     aria-label={t('Move widget')}
                     data-test="canvas-drag-handle"
@@ -1760,7 +1966,8 @@ export default function CanvasGridSurface({
                   <Remove
                     type="button"
                     depth={depth}
-                    offset={handlesTop}
+                    shift={handleShift}
+                    rowTop={handlesTop}
                     className="canvas-handle"
                     aria-label={t('Remove widget')}
                     data-test="canvas-remove-handle"

@@ -62,6 +62,7 @@ CanvasErrorType = Literal[
     "CanvasPlacementNotFoundError",
     "WidgetNotFoundError",
     "QueryError",
+    "OAuth2Redirect",
     "RendererError",
     "DraftUnavailable",
     "DraftRevisionConflict",
@@ -193,6 +194,63 @@ class PreviewWidgetResponse(_Compact):
     error_type: CanvasErrorType | None = None
 
 
+class CanvasWidgetData(_Compact):
+    placement_id: str
+    title: str | None = Field(
+        default=None, description="The title shown above the placement."
+    )
+    widget_type: str | None = None
+    row_count: int | None = Field(
+        default=None, description="Rows the widget's query returned."
+    )
+    columns: list[str] | None = None
+    rows: list[dict[str, Any]] | None = Field(
+        default=None, description="The query's rows, up to ``max_rows``."
+    )
+    truncated: bool | None = Field(
+        default=None, description="True when ``rows`` stops before ``row_count``."
+    )
+    error: str | None = None
+    error_type: CanvasErrorType | None = None
+
+
+class CanvasUnreadWidget(_Compact):
+    placement_id: str
+    widget_type: str | None = None
+    reason: str
+
+
+class GetCanvasDataResponse(_Compact):
+    canvas_id: int | None = None
+    title: str | None = None
+    url: str | None = None
+    widgets: list[CanvasWidgetData] = Field(
+        default_factory=list,
+        description="One entry per placement with a query, in layout order.",
+    )
+    skipped: list[str] | None = Field(
+        default=None,
+        description=(
+            "Placements left out because ``max_widgets`` was reached or the "
+            "response had to be trimmed; at most 20 are listed."
+        ),
+    )
+    skipped_count: int | None = Field(
+        default=None, description="How many placements ``skipped`` stands for."
+    )
+    unread: list[CanvasUnreadWidget] | None = Field(
+        default=None,
+        description=(
+            "Extension widgets whose data this tool can't run, and why; at "
+            "most 20 are listed."
+        ),
+    )
+    unread_count: int | None = Field(
+        default=None, description="How many placements ``unread`` stands for."
+    )
+    error: str | None = None
+
+
 class CanvasDraftResponse(_Compact):
     """A canvas draft, or the result of a write to one."""
 
@@ -262,9 +320,3 @@ class CanvasDraftResponse(_Compact):
     operation: int | None = Field(
         default=None, description="Index of the operation that failed."
     )
-
-
-class CanvasSettingsSchemaResponse(BaseModel):
-    definition_version: int = 1
-    keys: list[str]
-    settings_schema: dict[str, Any]

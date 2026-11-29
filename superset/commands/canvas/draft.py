@@ -32,7 +32,10 @@ canvas on commit; a widget created in a draft that is discarded never exists.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -42,13 +45,14 @@ from superset_core.canvas import StoredWidget
 
 from superset import security_manager
 from superset.canvas.definition.pending import (
+    HidingWidgetResolver,
     pending_from_value,
     pending_to_value,
     PendingWidgetResolver,
 )
 from superset.canvas.definition.registry import get_widget_resolver
 from superset.canvas.definition.render import render_context
-from superset.canvas.definition.schemas import Operation
+from superset.canvas.definition.schemas import Operation, ROOT_ID
 from superset.canvas.definition.scopes import resolve_scopes
 from superset.commands.canvas.apply_ops import (
     apply_batches,
@@ -63,6 +67,7 @@ from superset.commands.canvas.exceptions import (
     DefinitionInvalidError,
     DraftConflictError,
 )
+from superset.commands.utils import raise_if_managed_externally
 from superset.daos.canvas import CanvasDAO
 from superset.exceptions import SupersetSecurityException
 from superset.extensions import cache_manager
@@ -71,6 +76,8 @@ from superset.utils import json
 from superset.utils.core import get_user_id
 
 KEY_PREFIX = "canvas_draft:"
+# How long a draft write may hold the draft's lock before it lapses.
+DRAFT_LOCK_TIMEOUT_SECONDS = 30
 OPERATIONS = TypeAdapter(list[Operation])
 
 
@@ -83,24 +90,62 @@ BY_USER = "user"
 BY_AI = "ai"
 
 
-def _change(op: dict[str, Any], before: dict[str, Any]) -> dict[str, Any] | None:
+LAYOUT_OPS = frozenset({"place", "move", "swap"})
+
+
+def _placed(definition: dict[str, Any]) -> set[str]:
+    return {
+        node["widgetId"]
+        for node in (definition.get("nodes") or {}).values()
+        if node.get("widgetId")
+    }
+
+
+def _parent_of(definition: dict[str, Any], node_id: str) -> str:
+    """Which container holds ``node_id``, or the root if nothing does."""
+    for parent, node in (definition.get("nodes") or {}).items():
+        if node_id in (node.get("children") or []):
+            return parent
+    return ROOT_ID
+
+
+def _change(
+    op: dict[str, Any], before: dict[str, Any], placed: dict[str, dict[str, int]]
+) -> dict[str, Any] | None:
     """
     What one operation did, in the words the banner lists it under.
 
     ``before`` is the definition as it stood when the operation was applied,
     which is the only place a move can be told from a resize: the operation
-    carries the layout it asked for, not the one it replaced.
+    carries the layout it asked for, not the one it replaced. ``placed`` is
+    where ``before`` resolved each placement, since a stored layout can leave
+    its spans to the grid.
     """
     kind = op.get("op")
     node_id = op.get("id")
     if not isinstance(node_id, str):
         return None
+    if kind == "move" and op.get("parent") not in (None, _parent_of(before, node_id)):
+        # Carried to another grid, which is a move whatever the spans say: a
+        # layout is in its own grid's units, so a widget taken from a
+        # twelve-column group onto a twenty-four-column canvas has its span
+        # doubled to keep the width it had. Compared as numbers that reads as
+        # a resize, and the widget came to wear a tag for something nobody
+        # did to it.
+        return {"kind": "moved", "nodeId": node_id}
     if kind == "add":
         return {"kind": "new", "nodeId": node_id}
     if kind == "remove":
         return {"kind": "removed", "nodeId": node_id}
-    if kind in {"place", "move"}:
-        was = (before.get("nodes") or {}).get(node_id, {}).get("layout") or {}
+    if kind in LAYOUT_OPS:
+        was = {
+            **((before.get("nodes") or {}).get(node_id, {}).get("layout") or {}),
+            **placed.get(node_id, {}),
+        }
+        # A swap carries no layout of its own -- it takes the partner's slot --
+        # so it reads as a move, which is what it is. Only the widget that was
+        # dragged is listed: the one it changed places with gave way, as the
+        # siblings a plain drop pushes aside do.
         now = op.get("layout") or {}
         resized = any(
             span in now and now[span] != was.get(span)
@@ -116,7 +161,8 @@ class CanvasDraft:
     token: str
     # The principal that created the draft; only it can use the token.
     owner_id: int | None
-    canvas_id: int
+    # Authorized request-local model; only its ID is persisted in the cache.
+    canvas: Canvas
     # The canvas revision the draft started from; commit requires it unchanged.
     base_revision: int
     # Incremented on every accepted write to the draft.
@@ -163,8 +209,28 @@ class CanvasDraft:
     def can_redo(self) -> bool:
         return bool(self.undone)
 
+    @property
+    def canvas_id(self) -> int:
+        return self.canvas.id
+
+    @cached_property
+    def _saved_placed(self) -> set[str]:
+        # The saved canvas doesn't change under a draft within a request.
+        return _placed(CanvasDAO.load(self.canvas))
+
     def resolver(self) -> PendingWidgetResolver:
-        return PendingWidgetResolver(get_widget_resolver(), self.widgets)
+        """
+        The draft's widgets over the saved ones. A saved widget the draft
+        places but the canvas no longer does is read as a version preview
+        reads it: only if the user could place it again.
+        """
+        base = get_widget_resolver()
+        returning = _placed(self.definition) - set(self.widgets)
+        if returning:
+            returning -= self._saved_placed
+        if returning and (hidden := returning - base.placeable(returning)):
+            base = HidingWidgetResolver(base, hidden)
+        return PendingWidgetResolver(base, self.widgets)
 
     def to_value(self) -> dict[str, Any]:
         return {
@@ -205,6 +271,33 @@ def _save(draft: CanvasDraft) -> None:
     )
 
 
+@contextmanager
+def _draft_write_lock(token: str) -> Iterator[None]:
+    """
+    Hold the draft's write lock while it is read, changed and saved again.
+
+    A write is a read-modify-write of the cache entry, so two of them based on
+    the same revision would otherwise both pass the revision check and the
+    second save would drop the first one's operations. Held, the second sees
+    the revision the first wrote and gets the usual conflict. A writer that
+    finds the lock taken is refused the same way rather than kept waiting.
+    """
+    cache = cache_manager.explore_form_data_cache
+    lock_key = f"{_cache_key(token)}:lock"
+    holder = uuid4().hex
+    if not cache.add(lock_key, holder, timeout=DRAFT_LOCK_TIMEOUT_SECONDS):
+        draft = load_draft(token)
+        raise DraftConflictError(draft.revision, draft_revision=draft.revision)
+    try:
+        yield
+    finally:
+        # Not a compare-and-delete, which the cache has no primitive for; the
+        # timeout is far longer than a write takes, so another holder's lock
+        # is not dropped in practice.
+        if cache.get(lock_key) == holder:
+            cache.delete(lock_key)
+
+
 def _editable_canvas(canvas_ref: int | str) -> Canvas:
     canvas = CanvasDAO.find_by_id_or_uuid(str(canvas_ref))
     if canvas is None:
@@ -228,11 +321,11 @@ def load_draft(token: str) -> CanvasDraft:
     value = json.loads(raw)
     if value.get("ownerId") is None or value["ownerId"] != get_user_id():
         raise CanvasDraftNotFoundError()
-    _editable_canvas(value["canvasId"])
+    canvas = _editable_canvas(value["canvasId"])
     return CanvasDraft(
         token=token,
         owner_id=value["ownerId"],
-        canvas_id=value["canvasId"],
+        canvas=canvas,
         base_revision=value["baseRevision"],
         revision=value["revision"],
         definition=value["definition"],
@@ -289,6 +382,13 @@ def draft_payload(draft: CanvasDraft, resolved: bool = True) -> dict[str, Any]:
             for step in reversed(draft.steps)
             for change in reversed(step.get("changes") or [])
         ],
+        # Whether the user has done anything, which is not the same as whether
+        # anything is *listed*: an operation with no node to name it after --
+        # a canvas setting, say -- is a step that took effect and leaves
+        # ``changes`` empty. Saving is offered on this rather than on the list,
+        # or a draft that only changed a setting could never be saved. Undo
+        # takes a step back off, so undoing to the start empties this too.
+        "empty": not draft.steps,
         # A draft only loads for someone who may edit its canvas
         # (``load_draft`` -> ``_editable_canvas``), so object editorship is
         # already settled and only the route-level permission is left. Named
@@ -297,8 +397,9 @@ def draft_payload(draft: CanvasDraft, resolved: bool = True) -> dict[str, Any]:
         "canEdit": security_manager.can_access("can_write", "Canvas"),
     }
     if resolved:
-        payload.update(resolve_scopes(draft.definition, resolver=draft.resolver()))
-        payload.update(render_context(draft.definition, resolver=draft.resolver()))
+        resolver = draft.resolver()
+        payload.update(resolve_scopes(draft.definition, resolver=resolver))
+        payload.update(render_context(draft.definition, resolver=resolver))
     return payload
 
 
@@ -310,10 +411,12 @@ class CreateCanvasDraftCommand:
 
     def run(self) -> CanvasDraft:
         canvas = _editable_canvas(self._canvas_ref)
+        # Refused here too, so nobody builds a draft that commit would reject.
+        raise_if_managed_externally(canvas, CanvasForbiddenError)
         draft = CanvasDraft(
             token=str(uuid4()),
             owner_id=get_user_id(),
-            canvas_id=canvas.id,
+            canvas=canvas,
             base_revision=canvas.revision,
             revision=0,
             definition=CanvasDAO.load(canvas),
@@ -341,10 +444,15 @@ class ApplyCanvasDraftOperationsCommand:
         self._by = by
 
     def run(self) -> tuple[CanvasDraft, list[dict[str, Any]]]:
+        with _draft_write_lock(self._token):
+            return self._run()
+
+    def _run(self) -> tuple[CanvasDraft, list[dict[str, Any]]]:
         draft = load_draft(self._token)
         if self._revision != draft.revision:
             raise DraftConflictError(draft.revision, draft_revision=draft.revision)
-        if issues := placement_issues(self._ops, draft.resolver()):
+        resolver = draft.resolver()
+        if issues := placement_issues(self._ops, resolver):
             raise DefinitionInvalidError(
                 "The operations add widgets that cannot be placed", issues=issues
             )
@@ -355,10 +463,15 @@ class ApplyCanvasDraftOperationsCommand:
         logged = [operation.op for operation in applied]
         # Summarised against the definition as it stood, before it is
         # replaced: a resize is only a resize next to the span it replaced.
+        placed = (
+            render_context(before, resolver=resolver)["placements"]
+            if any(op.op.get("op") in LAYOUT_OPS for op in applied)
+            else {}
+        )
         changes = [
             change
             for operation in applied
-            if (change := _change(operation.op, before)) is not None
+            if (change := _change(operation.op, before, placed)) is not None
         ]
         draft.definition = definition
         # One group per request, so the replay resolves where this did, and
@@ -409,6 +522,10 @@ class RewindCanvasDraftCommand:
         self._forward = forward
 
     def run(self) -> CanvasDraft:
+        with _draft_write_lock(self._token):
+            return self._run()
+
+    def _run(self) -> CanvasDraft:
         draft = load_draft(self._token)
         if self._revision != draft.revision:
             raise DraftConflictError(draft.revision)
@@ -447,7 +564,7 @@ class RewindCanvasDraftCommand:
         draft.widgets = dict(draft.widget_history[-1]) if draft.widget_history else {}
         batches = [OPERATIONS.validate_python(group) for group in draft.ops]
         draft.definition, _ = apply_batches(
-            CanvasDAO.load(canvas), batches, draft.widgets
+            CanvasDAO.load(canvas), batches, draft.widgets, keep_unplaced=True
         )
         # Forward, like every other write: the revision is what concurrent
         # writers compare against, so stepping back must still move it on.
@@ -468,6 +585,10 @@ class CommitCanvasDraftCommand:
         self._revision = revision
 
     def run(self) -> CommitResult:
+        with _draft_write_lock(self._token):
+            return self._run()
+
+    def _run(self) -> CommitResult:
         draft = load_draft(self._token)
         if self._revision != draft.revision:
             raise DraftConflictError(draft.revision, draft_revision=draft.revision)
@@ -493,7 +614,7 @@ class CommitCanvasDraftCommand:
             result = CommitResult(applied.revision)
         else:
             result = CommitResult(_editable_canvas(draft.canvas_id).revision)
-        DeleteCanvasDraftCommand(self._token).run()
+        _discard(self._token)
         return result
 
 
@@ -503,6 +624,14 @@ class DeleteCanvasDraftCommand:
     def __init__(self, token: str) -> None:
         self._token = token
 
-    def run(self) -> None:
-        load_draft(self._token)
-        cache_manager.explore_form_data_cache.delete(_cache_key(self._token))
+    def run(self) -> CanvasDraft:
+        # Under the write lock, or a write in flight saves the draft again
+        # after it was discarded.
+        with _draft_write_lock(self._token):
+            return _discard(self._token)
+
+
+def _discard(token: str) -> CanvasDraft:
+    draft = load_draft(token)
+    cache_manager.explore_form_data_cache.delete(_cache_key(token))
+    return draft

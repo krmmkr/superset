@@ -3687,6 +3687,7 @@ ExclusionEntry = Callable[[int | None], Query | Select | Subquery]
 class ExtraAccessQueryExclusions(TypedDict, total=False):
     charts: ExclusionEntry
     dashboards: ExclusionEntry
+    canvases: ExclusionEntry
     # Narrower than the two above: assets selectable as the target of a
     # scheduled report, which renders as the configured executor rather than
     # as the user who created it. A deployment may hold assets a user can read

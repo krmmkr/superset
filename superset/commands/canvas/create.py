@@ -24,8 +24,9 @@ from typing import Any
 from flask import current_app
 from marshmallow import ValidationError
 
+from superset.canvas.definition.ops import newly_unreadable
 from superset.canvas.definition.registry import get_widget_resolver
-from superset.canvas.definition.schemas import empty_definition
+from superset.canvas.definition.schemas import canonical_widget_id, empty_definition
 from superset.canvas.definition.validation import (
     DefinitionValidationError,
     normalize_definition,
@@ -72,6 +73,21 @@ class CreateCanvasCommand(CreateMixin, BaseCommand):
 
     def _validate_definition(self, exceptions: list[ValidationError]) -> None:
         raw = self._properties.pop("definition", None) or empty_definition()
+        # Before validating, whose errors name what a widget is: one the
+        # caller cannot read must look the same as one that does not exist.
+        if hidden := self._hidden_widgets(raw):
+            exceptions.append(
+                ValidationError(
+                    {
+                        f"/nodes/{node_id}/widgetId": [
+                            "unknown widget, or no access to it"
+                        ]
+                        for node_id, widget_id in hidden.items()
+                    },
+                    field_name="definition",
+                )
+            )
+            return
         try:
             definition = normalize_definition(check_definition_version(raw))
         except DefinitionVersionError as ex:
@@ -87,25 +103,48 @@ class CreateCanvasCommand(CreateMixin, BaseCommand):
                 )
             )
             return
-        widget_ids = {
-            node["widgetId"]
-            for node in definition["nodes"].values()
-            if "widgetId" in node
-        }
-        if hidden := widget_ids - get_widget_resolver().placeable(widget_ids):
-            exceptions.append(
-                ValidationError(
-                    {
-                        f"/nodes/{node_id}/widgetId": [
-                            "unknown widget, or no access to it"
-                        ]
-                        for node_id, node in definition["nodes"].items()
-                        if node.get("widgetId") in hidden
-                    },
-                    field_name="definition",
-                )
-            )
+        if denied := self._unreadable_bindings(definition):
+            exceptions.append(ValidationError(denied, field_name="definition"))
             return
         self._properties["definition"] = json.dumps(definition)
         self._properties["definition_version"] = definition["version"]
         self._properties["revision"] = 1
+
+    @staticmethod
+    def _unreadable_bindings(definition: dict[str, Any]) -> dict[str, list[str]]:
+        """Inline props binding a dataset the caller can't read, by props path."""
+        denied: dict[str, list[str]] = {}
+        for node_id, node in definition["nodes"].items():
+            props = node.get("props")
+            if not isinstance(props, dict):
+                continue
+            try:
+                unreadable = newly_unreadable(props, None)
+            except ValueError as ex:
+                denied[f"/nodes/{node_id}/props"] = [str(ex)]
+                continue
+            for dataset_id, path in unreadable.items():
+                pointer = "/".join(("", "nodes", node_id, "props", *path))
+                denied[pointer] = [f"unknown dataset {dataset_id}, or no access to it"]
+        return denied
+
+    @staticmethod
+    def _hidden_widgets(raw: Any) -> dict[str, str]:
+        """Placements in ``raw`` of widgets the caller may not place, by node id."""
+        nodes = raw.get("nodes") if isinstance(raw, dict) else None
+        if not isinstance(nodes, dict):
+            return {}
+        placed = {
+            str(node_id): node["widgetId"]
+            for node_id, node in nodes.items()
+            if isinstance(node, dict) and isinstance(node.get("widgetId"), str)
+        }
+        if not placed:
+            return {}
+        allowed = get_widget_resolver().placeable(set(placed.values()))
+        return {
+            node_id: widget_id
+            for node_id, widget_id in placed.items()
+            if widget_id not in allowed
+            and canonical_widget_id(widget_id) not in allowed
+        }

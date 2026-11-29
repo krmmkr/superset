@@ -16,72 +16,46 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { useContext, useMemo } from 'react';
 import type { ComponentType } from 'react';
-import type { canvas as canvasApi } from '@apache-superset/core';
+import type { CanvasRendererProps } from 'src/core/canvas/types';
 import { t } from '@apache-superset/core/translation';
 import { css, styled } from '@apache-superset/core/theme';
 import { SafeMarkdown, Tabs, Typography } from '@superset-ui/core/components';
-import { Icons } from '@superset-ui/core/components/Icons';
-import { canvas } from 'src/core';
+import { registerWidgetRenderer } from 'src/core';
 import EchartsRenderer from './echarts/EchartsRenderer';
 import type { DataBinding } from './echarts/chartData';
 import { renderTemplate } from './markdownTemplate';
 import { MetricTileRenderer, TableRenderer } from './dataRenderers';
 import { useWidgetRows } from './useWidgetRows';
 import WithQuery from './WithQuery';
-import FilterDateRangeRenderer from './FilterDateRangeRenderer';
 import FilterSelectRenderer from './FilterSelectRenderer';
-import ParameterRenderer from './ParameterRenderer';
-import PivotTableRenderer from './PivotTableRenderer';
-import { CanvasActiveTabContext } from './widgetChrome';
+import { WidgetError, WidgetSkeleton } from './WidgetStates';
 
-type Props = canvasApi.CanvasWidgetProps;
+type Props = CanvasRendererProps;
 
 const text = (value: unknown): string =>
   typeof value === 'string' ? value : '';
 
-function interpolateParams(
-  template: string,
-  customizations: canvasApi.CanvasWidgetProps['customizations'],
-): string {
-  if (
-    !template ||
-    !Array.isArray(customizations) ||
-    customizations.length === 0
-  ) {
-    return template;
+// The open pane fills the container, so its grid -- and the drop targets in
+// it -- reach the container's bottom edge, and an empty tab still has room
+// to drop into.
+const fullPane = css`
+  & > .ant-tabs-tabpane {
+    height: 100%;
   }
-  const map = new Map<string, string>();
-  for (const item of customizations) {
-    const val = item?.value as { name?: unknown; value?: unknown } | undefined;
-    if (val && typeof val.name === 'string' && val.value !== undefined) {
-      map.set(
-        val.name,
-        typeof val.value === 'number'
-          ? val.value.toLocaleString()
-          : String(val.value),
-      );
-    }
-  }
-  return template.replace(/\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g, (match, key) =>
-    map.has(key) ? map.get(key)! : match,
-  );
-}
+`;
 
-const TabsRenderer = ({ nodeId, childNodes }: Props) => {
-  const onTabChange = useContext(CanvasActiveTabContext);
-  return (
-    <Tabs
-      onChange={key => onTabChange?.(nodeId, key)}
-      items={childNodes.map(child => ({
-        key: child.nodeId,
-        label: text(child.props?.title) || t('Untitled tab'),
-        children: child.element,
-      }))}
-    />
-  );
-};
+const TabsRenderer = ({ childNodes }: Props) => (
+  <Tabs
+    fullHeight
+    contentStyle={fullPane}
+    items={childNodes.map(child => ({
+      key: child.nodeId,
+      label: text(child.props?.title) || t('Untitled tab'),
+      children: child.element,
+    }))}
+  />
+);
 
 /**
  * A container's box, with its grid filling whatever its own chrome leaves.
@@ -116,14 +90,35 @@ const GroupTitle = styled(Typography.Title)`
      */
     && {
       height: var(--canvas-chrome-rows, ${theme.sizeUnit * 14}px);
+      /* Kept whole by the grid below it, which takes what is left. */
+      flex: none;
+      min-width: 0;
       box-sizing: border-box;
       margin-top: 0;
       margin-bottom: 0;
+      /*
+       * Clear of the frame of a child in the first row: the surface draws a
+       * widget's frame and selection 2 units outside its box (see
+       * Interactive), which puts that line in the bottom of this strip.
+       */
+      padding-bottom: ${theme.sizeUnit * 2 + theme.lineWidth}px;
       /* Sat at the bottom of the strip, clear of the grip at the top of it. */
       display: flex;
       align-items: flex-end;
+      gap: ${theme.sizeUnit * 2}px;
     }
   `}
+`;
+
+/**
+ * The name inside the strip, cut short to fit it. The strip lays out as a
+ * row, which text-overflow does not apply to, so the cut is made here.
+ */
+const GroupTitleText = styled.span`
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 `;
 
 const Container = styled.section`
@@ -141,7 +136,11 @@ const GroupRenderer = ({ props, renderGrid }: Props) => {
   const title = text(props?.title);
   return (
     <Container>
-      {title && <GroupTitle level={5}>{title}</GroupTitle>}
+      {title && (
+        <GroupTitle level={5}>
+          <GroupTitleText title={title}>{title}</GroupTitleText>
+        </GroupTitle>
+      )}
       {/* A title takes the strip the group's own handles sit in, so no child
           of it has handles to clear; see `stepsAside`. */}
       {renderGrid({ chromeAbove: Boolean(title) })}
@@ -187,160 +186,24 @@ const Markdown = styled.div`
 `;
 
 const MarkdownRenderer = (widget: Props) => {
-  const { props, filters, crossFilters, refreshKey, customizations } = widget;
+  const { props, filters, refreshKey } = widget;
   const binding = props?.dataBinding as DataBinding | undefined;
-  const effectiveFilters = useMemo(
-    () => [...filters, ...(crossFilters ?? [])],
-    [filters, crossFilters],
-  );
-  const { rows, error, query, language, datasource } = useWidgetRows(
-    widget,
-    effectiveFilters,
-    refreshKey,
-  );
+  const { rows, loading, error, query, language, datasource, retry } =
+    useWidgetRows(widget, filters, refreshKey);
 
-  const content = interpolateParams(text(props?.content), customizations);
+  const content = text(props?.content);
+  if (datasource && loading && rows.length === 0) {
+    return <WidgetSkeleton shape="text" />;
+  }
+  if (error) return <WidgetError message={error} onRetry={retry} />;
   return (
     <WithQuery query={query} language={language} datasource={datasource}>
       <Markdown>
         <SafeMarkdown
-          source={
-            error
-              ? `${t('Data unavailable')}: ${error}`
-              : binding?.datasetId
-                ? renderTemplate(content, rows)
-                : content
-          }
+          source={binding?.datasetId ? renderTemplate(content, rows) : content}
         />
       </Markdown>
     </WithQuery>
-  );
-};
-
-type CalloutVariant = 'info' | 'success' | 'warning' | 'error';
-
-const CALLOUT_VARIANTS: ReadonlySet<string> = new Set<CalloutVariant>([
-  'info',
-  'success',
-  'warning',
-  'error',
-]);
-
-const CalloutBox = styled.div<{ variant: CalloutVariant }>`
-  ${({ theme, variant }) => {
-    const palette: Record<
-      CalloutVariant,
-      { bg: string; border: string; icon: string }
-    > = {
-      info: {
-        bg: theme.colorInfoBg,
-        border: theme.colorInfoBorder,
-        icon: theme.colorInfo,
-      },
-      success: {
-        bg: theme.colorSuccessBg,
-        border: theme.colorSuccessBorder,
-        icon: theme.colorSuccess,
-      },
-      warning: {
-        bg: theme.colorWarningBg,
-        border: theme.colorWarningBorder,
-        icon: theme.colorWarning,
-      },
-      error: {
-        bg: theme.colorErrorBg,
-        border: theme.colorErrorBorder,
-        icon: theme.colorError,
-      },
-    };
-    const colors = palette[variant];
-    return css`
-      height: 100%;
-      display: flex;
-      align-items: flex-start;
-      gap: ${theme.sizeUnit * 2.5}px;
-      padding: ${theme.sizeUnit * 3}px;
-      border-radius: ${theme.borderRadiusLG}px;
-      border: 1px solid ${colors.border};
-      background: ${colors.bg};
-      overflow: auto;
-
-      .callout-icon {
-        color: ${colors.icon};
-        margin-top: ${theme.sizeUnit * 0.5}px;
-        flex-shrink: 0;
-      }
-    `;
-  }}
-`;
-
-const CALLOUT_ICONS: Record<
-  CalloutVariant,
-  ComponentType<{ className?: string }>
-> = {
-  info: Icons.InfoCircleOutlined,
-  success: Icons.CheckCircleOutlined,
-  warning: Icons.ExclamationCircleOutlined,
-  error: Icons.CloseCircleOutlined,
-};
-
-const CalloutRenderer = ({ props, customizations }: Props) => {
-  const rawVariant = text(props?.variant);
-  const variant: CalloutVariant = CALLOUT_VARIANTS.has(rawVariant)
-    ? (rawVariant as CalloutVariant)
-    : 'info';
-  const Icon = CALLOUT_ICONS[variant];
-  const title = interpolateParams(text(props?.title), customizations);
-  const message = interpolateParams(text(props?.message), customizations);
-
-  return (
-    <CalloutBox variant={variant} role="note">
-      <Icon className="callout-icon" />
-      <div>
-        {title && (
-          <div>
-            <Typography.Text strong>{title}</Typography.Text>
-          </div>
-        )}
-        {message && <Typography.Text>{message}</Typography.Text>}
-      </div>
-    </CalloutBox>
-  );
-};
-
-const HeaderBox = styled.div`
-  ${({ theme }) => css`
-    height: 100%;
-    display: flex;
-    flex-direction: column;
-    justify-content: center;
-    gap: ${theme.sizeUnit * 0.5}px;
-    border-bottom: 1px solid ${theme.colorBorderSecondary};
-    padding-bottom: ${theme.sizeUnit * 2}px;
-  `}
-`;
-
-const HeaderRenderer = ({ props }: Props) => {
-  const title = text(props?.title);
-  const subtitle = text(props?.subtitle);
-  const rawLevel = typeof props?.level === 'number' ? props.level : 3;
-  const level = Math.min(5, Math.max(1, Math.round(rawLevel))) as
-    | 1
-    | 2
-    | 3
-    | 4
-    | 5;
-  return (
-    <HeaderBox>
-      {title && (
-        <Typography.Title level={level} style={{ margin: 0 }}>
-          {title}
-        </Typography.Title>
-      )}
-      {subtitle && (
-        <Typography.Text type="secondary">{subtitle}</Typography.Text>
-      )}
-    </HeaderBox>
   );
 };
 
@@ -351,15 +214,10 @@ export const BUILTIN_RENDERERS: Record<string, ComponentType<Props>> = {
   group: GroupRenderer,
   'filter.bar': GridRenderer,
   'filter.select': FilterSelectRenderer,
-  'filter.date_range': FilterDateRangeRenderer,
-  parameter: ParameterRenderer,
   markdown: MarkdownRenderer,
-  callout: CalloutRenderer,
-  header: HeaderRenderer,
   echarts: EchartsRenderer,
   'metric-tile': MetricTileRenderer,
   'ag-grid-table': TableRenderer,
-  'pivot-table': PivotTableRenderer,
 };
 
 let registered = false;
@@ -369,6 +227,6 @@ export function registerBuiltinRenderers(): void {
   if (registered) return;
   registered = true;
   Object.entries(BUILTIN_RENDERERS).forEach(([widgetType, component]) =>
-    canvas.registerWidgetRenderer(widgetType, component),
+    registerWidgetRenderer(widgetType, component),
   );
 }

@@ -16,68 +16,63 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { useContext, useEffect, useMemo, useRef, useState } from 'react';
-import type { canvas as canvasApi } from '@apache-superset/core';
+import { useContext, useEffect, useMemo, useState } from 'react';
+import type { CanvasRendererProps } from 'src/core/canvas/types';
 import { t } from '@apache-superset/core/translation';
 import { css, styled } from '@apache-superset/core/theme';
-import { SupersetClient } from '@superset-ui/core';
-import {
-  Checkbox,
-  Radio,
-  Select,
-  Typography,
-} from '@superset-ui/core/components';
+import { getClientErrorObject, SupersetClient } from '@superset-ui/core';
+import { Select } from '@superset-ui/core/components';
 import type { SelectFilterValue } from './echarts/chartData';
-import {
-  CanvasDraftContext,
-  CanvasFilterValuesContext,
-  CanvasVersionContext,
-} from './useWidgetRows';
+import { LOG_ACTIONS_CANVAS_ERROR } from 'src/logger/LogUtils';
+import { CanvasDraftContext, CanvasVersionContext } from './useWidgetRows';
+import { useCanvasLogger } from './useCanvasLogger';
 
 const Wrapper = styled.div`
   ${({ theme }) => css`
-    width: 100%;
-    min-width: 0;
     display: flex;
     flex-direction: column;
     gap: ${theme.sizeUnit}px;
+    min-width: ${theme.sizeUnit * 50}px;
   `}
 `;
 
-const CheckboxList = styled.div<{ vertical: boolean }>`
-  ${({ theme, vertical }) => css`
-    .ant-checkbox-group {
-      display: flex;
-      flex-direction: ${vertical ? 'column' : 'row'};
-      flex-wrap: wrap;
-      gap: ${theme.sizeUnit * 1.5}px;
-    }
+const Label = styled.span`
+  ${({ theme }) => css`
+    color: ${theme.colorTextSecondary};
+    font-size: ${theme.fontSizeSM}px;
+    font-weight: ${theme.fontWeightNormal};
+    line-height: ${theme.lineHeightSM};
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   `}
 `;
+
+/** `order_date` as "Order date", for a filter nobody named. */
+export const humanize = (column: string): string => {
+  const words = column.replace(/[_-]+/g, ' ').trim().toLowerCase();
+  return words.charAt(0).toUpperCase() + words.slice(1);
+};
 
 const strings = (value: unknown): string[] =>
   Array.isArray(value) ? value.map(String) : [];
 
 function FilterSelect({
-  nodeId,
   datasetId,
   column,
   props,
   refreshKey,
   setFilterValue,
-}: canvasApi.CanvasWidgetProps & { datasetId: number; column: string }) {
+  canvasId,
+  nodeId,
+  title,
+}: CanvasRendererProps & { datasetId: number; column: string }) {
   const draftToken = useContext(CanvasDraftContext);
   const versionUuid = useContext(CanvasVersionContext);
-  const label =
-    typeof props?.label === 'string' && props.label
-      ? props.label
-      : column || t('Filter');
-  const displayMode =
-    props?.displayMode === 'checkbox' || props?.displayMode === 'radio'
-      ? props.displayMode
-      : 'select';
-  const orientation =
-    props?.orientation === 'vertical' ? 'vertical' : 'horizontal';
+  const log = useCanvasLogger(canvasId, {
+    isDraft: Boolean(draftToken),
+    versionUuid,
+  });
   const staticOptions = strings(props?.options);
   const optionsKey = JSON.stringify([
     staticOptions,
@@ -88,20 +83,9 @@ function FilterSelect({
     key: optionsKey,
     values: [],
   });
-  const [selected, setSelected] = useState<string[]>(() =>
+  const [selected, setSelected] = useState(() =>
     strings(props?.defaultSelection),
   );
-  const hadLiveValue = useRef(false);
-  const liveFilterValue = useContext(CanvasFilterValuesContext)[nodeId];
-
-  useEffect(() => {
-    if (liveFilterValue !== undefined) {
-      hadLiveValue.current = true;
-    } else if (hadLiveValue.current) {
-      hadLiveValue.current = false;
-      setSelected([]);
-    }
-  }, [liveFilterValue]);
 
   useEffect(() => {
     setFetched(previous =>
@@ -120,8 +104,20 @@ function FilterSelect({
           });
         }
       })
-      .catch(() => {
-        if (!cancelled) setFetched({ key: optionsKey, values: [] });
+      .catch(async response => {
+        if (cancelled) return;
+        setFetched({ key: optionsKey, values: [] });
+        // Worth reporting even though nothing is thrown: the filter renders
+        // as an empty dropdown, so the failure is invisible to the user as
+        // well as to us, and shows up later as "the data looks wrong".
+        const error = await getClientErrorObject(response);
+        log(LOG_ACTIONS_CANVAS_ERROR, {
+          scope: 'filter_values',
+          placement_id: nodeId,
+          status: error.status,
+          error_type: error.errors?.[0]?.error_type,
+          has_err: true,
+        });
       });
     return () => {
       cancelled = true;
@@ -160,42 +156,24 @@ function FilterSelect({
     [fetched, optionsKey],
   );
 
+  const label = title || humanize(column) || t('Filter');
   return (
     <Wrapper>
-      <Typography.Text strong>{label}</Typography.Text>
-      {displayMode === 'checkbox' && (
-        <CheckboxList vertical={orientation === 'vertical'}>
-          <Checkbox.Group
-            aria-label={label}
-            options={options}
-            value={selected}
-            onChange={checked => setSelected(strings(checked))}
-          />
-        </CheckboxList>
-      )}
-      {displayMode === 'radio' && (
-        <Radio.Group
-          aria-label={label}
-          value={selected[0] ?? '__all__'}
-          spaceConfig={{ direction: orientation, wrap: true }}
-          options={[{ label: t('All'), value: '__all__' }, ...options]}
-          onChange={e => {
-            const val = String(e.target.value);
-            setSelected(val === '__all__' ? [] : [val]);
-          }}
-        />
-      )}
-      {displayMode === 'select' && (
-        <Select
-          ariaLabel={label}
-          mode="multiple"
-          allowClear
-          placeholder={t('All')}
-          options={options}
-          value={selected}
-          onChange={value => setSelected(strings(value))}
-        />
-      )}
+      <Label title={label} data-test="canvas-filter-label">
+        {label}
+      </Label>
+      <Select
+        ariaLabel={label}
+        mode="multiple"
+        allowClear
+        placeholder={t('All')}
+        options={options}
+        value={selected}
+        onChange={value => {
+          const values = strings(value);
+          setSelected(values);
+        }}
+      />
     </Wrapper>
   );
 }
@@ -205,9 +183,7 @@ function FilterSelect({
  * its scope as `{datasetId, column, values}`, or clears when nothing is
  * selected.
  */
-export default function FilterSelectRenderer(
-  widget: canvasApi.CanvasWidgetProps,
-) {
+export default function FilterSelectRenderer(widget: CanvasRendererProps) {
   const datasetId = Number(widget.props?.datasetId);
   const column =
     typeof widget.props?.column === 'string' ? widget.props.column : '';

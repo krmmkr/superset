@@ -16,15 +16,16 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { ReactNode, useContext, useState } from 'react';
+import { ReactNode, useContext, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { t } from '@apache-superset/core/translation';
 import { css, styled, useTheme } from '@apache-superset/core/theme';
 import {
   Button,
-  Modal,
+  ModalTrigger,
   NoAnimationDropdown,
 } from '@superset-ui/core/components';
+import type { ModalTriggerRef } from '@superset-ui/core/components/ModalTrigger';
 import { Icons } from '@superset-ui/core/components/Icons';
 import { Menu, MenuItem } from '@superset-ui/core/components/Menu';
 import type { SupportedLanguage } from '@superset-ui/core/components/CodeSyntaxHighlighter';
@@ -63,10 +64,11 @@ const Frame = styled.div`
        * against it puts the menu on top of the scrollbar on any widget whose
        * content scrolls, in a plan or not.
        *
-       * One inset covers both: wider than a resize handle, and wider than a
-       * scrollbar on the platforms that give one width.
+       * One inset covers both: wider than the part of a resize handle inside
+       * the box, and about a scrollbar's width on the platforms that give one
+       * width. It also matches the grip's inset on the left.
        */
-      right: ${theme.sizeUnit * 5}px;
+      right: ${theme.sizeUnit * 4}px;
       z-index: 1;
       opacity: 0;
     }
@@ -80,31 +82,7 @@ const Frame = styled.div`
 `;
 
 const VIEW_QUERY = 'view_query';
-const MAXIMIZE = 'maximize';
-const EXPORT_CSV = 'export_csv';
 const LANGUAGES: SupportedLanguage[] = ['sql', 'htmlbars', 'markdown', 'json'];
-
-function downloadCsv(rows: Record<string, unknown>[], filename: string) {
-  if (rows.length === 0) return;
-  const headers = Object.keys(rows[0]);
-  const escapeCell = (val: unknown) => {
-    const str = val === null || val === undefined ? '' : String(val);
-    return /[",\n\r]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
-  };
-  const lines = [
-    headers.map(escapeCell).join(','),
-    ...rows.map(row => headers.map(h => escapeCell(row[h])).join(',')),
-  ];
-  const blob = new Blob([lines.join('\n')], {
-    type: 'text/csv;charset=utf-8;',
-  });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = `${filename || 'widget-data'}.csv`;
-  link.click();
-  URL.revokeObjectURL(url);
-}
 
 export interface WithQueryProps {
   /** The query that produced the widget's data, when the user may see it. */
@@ -112,12 +90,6 @@ export interface WithQueryProps {
   language?: string;
   /** The widget's dataset, `<id>__table`, for opening the query in SQL Lab. */
   datasource?: string;
-  /** Optional rows for CSV export. */
-  rows?: Record<string, unknown>[];
-  /** Optional title used for the maximize modal and CSV filename. */
-  title?: string;
-  /** Optional renderer for the maximized modal body (e.g. charts needing a fresh DOM container). */
-  renderMaximized?: () => ReactNode;
   children: ReactNode;
 }
 
@@ -130,46 +102,40 @@ export default function WithQuery({
   query,
   language,
   datasource = '',
-  rows,
-  title,
-  renderMaximized,
   children,
 }: WithQueryProps) {
   const theme = useTheme();
   // Where a canvas wants this widget's chrome; null when rendered on its own.
   const chrome = useContext(CanvasWidgetChromeContext);
   const [open, setOpen] = useState(false);
-  const [maximized, setMaximized] = useState(false);
-  const [queryOpen, setQueryOpen] = useState(false);
-  if (!query && !rows?.length) return <>{children}</>;
+  const queryModal = useRef<ModalTriggerRef['current']>(null);
+  if (!query) return <>{children}</>;
 
   const items: MenuItem[] = [
     {
-      key: MAXIMIZE,
+      key: VIEW_QUERY,
       label: (
-        <div data-test="maximize-widget-menu-item">{t('Maximize')}</div>
+        <ModalTrigger
+          ref={queryModal}
+          triggerNode={
+            <div data-test="view-query-menu-item">{t('View query')}</div>
+          }
+          modalTitle={t('View query')}
+          modalBody={
+            <ViewQuery
+              sql={query}
+              datasource={datasource}
+              language={
+                LANGUAGES.find(supported => supported === language) ?? 'sql'
+              }
+            />
+          }
+          draggable
+          resizable
+          responsive
+        />
       ),
     },
-    ...(rows && rows.length > 0
-      ? [
-          {
-            key: EXPORT_CSV,
-            label: (
-              <div data-test="export-csv-menu-item">{t('Export to CSV')}</div>
-            ),
-          },
-        ]
-      : []),
-    ...(query
-      ? [
-          {
-            key: VIEW_QUERY,
-            label: (
-              <div data-test="view-query-menu-item">{t('View query')}</div>
-            ),
-          },
-        ]
-      : []),
   ];
 
   const controls = (
@@ -178,13 +144,9 @@ export default function WithQuery({
         <Menu
           selectable={false}
           items={items}
-          onClick={({ key }) => {
-            if (key === VIEW_QUERY) {
-              setQueryOpen(true);
-            } else if (key === MAXIMIZE) {
-              setMaximized(true);
-            } else if (key === EXPORT_CSV && rows?.length) {
-              downloadCsv(rows, title || 'widget-data');
+          onClick={({ key, domEvent }) => {
+            if (key === VIEW_QUERY && !queryModal.current?.showModal) {
+              queryModal.current?.open(domEvent);
             }
             setOpen(false);
           }}
@@ -228,45 +190,6 @@ export default function WithQuery({
        * its own.
        */}
       {chrome ? createPortal(controls, chrome) : controls}
-      <Modal
-        show={maximized}
-        onHide={() => setMaximized(false)}
-        title={title || t('Widget')}
-        hideFooter
-        responsive
-      >
-        {maximized && (
-          <div
-            css={css`
-              height: 65vh;
-              overflow: auto;
-            `}
-          >
-            {renderMaximized ? renderMaximized() : children}
-          </div>
-        )}
-      </Modal>
-      {query && (
-        <Modal
-          show={queryOpen}
-          onHide={() => setQueryOpen(false)}
-          title={t('View query')}
-          hideFooter
-          draggable
-          resizable
-          responsive
-        >
-          {queryOpen && (
-            <ViewQuery
-              sql={query}
-              datasource={datasource}
-              language={
-                LANGUAGES.find(supported => supported === language) ?? 'sql'
-              }
-            />
-          )}
-        </Modal>
-      )}
     </Frame>
   );
 }
