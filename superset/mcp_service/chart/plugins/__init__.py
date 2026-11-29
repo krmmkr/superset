@@ -55,6 +55,7 @@ from superset.mcp_service.chart.plugins.mixed_timeseries import (
 )
 from superset.mcp_service.chart.plugins.pie import PieChartPlugin
 from superset.mcp_service.chart.plugins.pivot_table import PivotTableChartPlugin
+from superset.mcp_service.chart.plugins.radar import RadarChartPlugin
 from superset.mcp_service.chart.plugins.sankey_multi_level import (
     SankeyMultiLevelChartPlugin,
 )
@@ -72,6 +73,7 @@ register(TableChartPlugin())
 register(PieChartPlugin())
 register(SunburstChartPlugin())
 register(GaugeChartPlugin())
+register(RadarChartPlugin())
 register(TreemapChartPlugin())
 register(BubbleChartPlugin())
 register(PivotTableChartPlugin())
@@ -106,6 +108,7 @@ __all__ = [
     "InteractivePivotChartPlugin",
     "MixedTimeseriesChartPlugin",
     "PieChartPlugin",
+    "RadarChartPlugin",
     "PivotTableChartPlugin",
     "SankeyMultiLevelChartPlugin",
     "SunburstChartPlugin",
