@@ -36,7 +36,10 @@ from superset.mcp_service.chart.schemas import (
     BoxPlotChartConfig,
     BubbleChartConfig,
     BulletChartConfig,
+    CalendarHeatmapCustomChartConfig,
     CountryMapChartConfig,
+    CustomControlsChartConfig,
+    CustomDatePickerChartConfig,
     DeckScatterChartConfig,
     GanttChartConfig,
     GaugeChartConfig,
@@ -46,6 +49,8 @@ from superset.mcp_service.chart.schemas import (
     MixedTimeseriesChartConfig,
     PieChartConfig,
     PivotTableChartConfig,
+    RadarChartConfig,
+    SankeyMultiLevelChartConfig,
     SunburstChartConfig,
     TableChartConfig,
     TreemapChartConfig,
@@ -79,6 +84,7 @@ _CHART_TYPE_ADAPTERS: Dict[str, TypeAdapter[Any]] = {
     "sunburst": TypeAdapter(SunburstChartConfig),
     "gauge": TypeAdapter(GaugeChartConfig),
     "treemap_v2": TypeAdapter(TreemapChartConfig),
+    "radar": TypeAdapter(RadarChartConfig),
     "pivot_table": TypeAdapter(PivotTableChartConfig),
     "interactive_pivot": TypeAdapter(InteractivePivotChartConfig),
     "mixed_timeseries": TypeAdapter(MixedTimeseriesChartConfig),
@@ -89,6 +95,10 @@ _CHART_TYPE_ADAPTERS: Dict[str, TypeAdapter[Any]] = {
     "bubble_v2": TypeAdapter(BubbleChartConfig),
     "waterfall": TypeAdapter(WaterfallChartConfig),
     "gantt": TypeAdapter(GanttChartConfig),
+    "custom_controls": TypeAdapter(CustomControlsChartConfig),
+    "custom_datepicker": TypeAdapter(CustomDatePickerChartConfig),
+    "sankey_multi_level": TypeAdapter(SankeyMultiLevelChartConfig),
+    "calendar_heatmap_custom": TypeAdapter(CalendarHeatmapCustomChartConfig),
 }
 
 VALID_CHART_TYPES = sorted(_CHART_TYPE_ADAPTERS.keys())
@@ -294,6 +304,16 @@ _CHART_EXAMPLES: Dict[str, list[Dict[str, Any]]] = {
             "size": {"name": "population", "aggregate": "SUM"},
         },
     ],
+    "radar": [
+        {
+            "chart_type": "radar",
+            "metrics": [
+                {"name": "speed", "aggregate": "AVG"},
+                {"name": "power", "aggregate": "AVG"},
+                {"name": "range", "aggregate": "AVG"},
+            ],
+        },
+    ],
     "waterfall": [
         {
             "chart_type": "waterfall",
@@ -341,6 +361,41 @@ _CHART_EXAMPLES: Dict[str, list[Dict[str, Any]]] = {
             "number_format": ",.2f",
             "sort_by_metric": False,
             "row_limit": 100,
+        },
+    ],
+    "custom_controls": [
+        {
+            "chart_type": "custom_controls",
+            "filter_column": {"name": "region"},
+            "control_type": "Dropdown",
+            "multi_select": True,
+        },
+    ],
+    "custom_datepicker": [
+        {
+            "chart_type": "custom_datepicker",
+            "filter_column": {"name": "order_date"},
+            "picker_type": "RangePicker",
+            "preset_ranges": True,
+        },
+    ],
+    "sankey_multi_level": [
+        {
+            "chart_type": "sankey_multi_level",
+            "groupby": [
+                {"name": "source_channel"},
+                {"name": "product_category"},
+                {"name": "order_status"},
+            ],
+            "metric": {"name": "revenue", "aggregate": "SUM"},
+        },
+    ],
+    "calendar_heatmap_custom": [
+        {
+            "chart_type": "calendar_heatmap_custom",
+            "temporal_column": "order_date",
+            "metrics": [{"name": "revenue", "aggregate": "SUM"}],
+            "time_grain": "P1D",
         },
     ],
 }
@@ -440,7 +495,8 @@ def get_chart_type_schema(
     Valid chart_type values depend on the host deployment. Core types are xy,
     country_map, world_map, deck_scatter, table, pie, sunburst, bullet, gauge,
     treemap_v2,
-    bubble_v2, pivot_table, mixed_timeseries, handlebars, big_number, histogram,
+    bubble_v2, radar, pivot_table, mixed_timeseries, handlebars, big_number,
+    histogram,
     box_plot, waterfall, and gantt. Deployments that enable an AG Grid pivot
     extension also expose interactive_pivot.
 

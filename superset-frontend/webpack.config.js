@@ -460,6 +460,7 @@ const config = {
       This prevents "Module not found" errors for moment locale files.
       */
       'moment/min/moment-with-locales': false,
+      '@antv/g2': false,
     },
     extensions: ['.ts', '.tsx', '.js', '.jsx', '.yml'],
     fallback: {
@@ -534,6 +535,11 @@ const config = {
             },
           },
         ],
+      },
+      {
+        test: /\.less$/,
+        include: /node_modules\/@antv/,
+        type: 'asset/source',
       },
       /* for css linking images (and viz plugin thumbnails) */
       {
@@ -689,18 +695,21 @@ if (isDevMode) {
   };
 }
 
-// To
-// e.g. npm run package-stats
 if (process.env.BUNDLE_ANALYZER) {
   config.plugins.push(new BundleAnalyzerPlugin({ analyzerMode: 'static' }));
   config.plugins.push(
     // this creates an HTML page with a sunburst diagram of dependencies.
     // you'll find it at superset/static/stats/statistics.html
     // note that the file is >100MB so it's in .gitignore
-    new Visualizer({
-      filename: path.join('..', 'stats', 'statistics.html'),
-      throwOnError: true,
-    }),
+    new Visualizer(
+      {
+        filename: path.join('..', 'stats', 'statistics.html'),
+        throwOnError: true,
+      },
+      {
+        chunkModules: false,
+      },
+    ),
   );
 }
 

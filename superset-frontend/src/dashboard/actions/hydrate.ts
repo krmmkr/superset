@@ -81,6 +81,7 @@ export interface HydrateChartData {
   slice_id: number;
   slice_url: string;
   slice_name: string;
+  localized_name?: string | null;
   /** Withheld by the API for charts whose datasource the viewer cannot access. */
   form_data?: JsonObject;
   description: string;
@@ -146,6 +147,37 @@ export const hydrateDashboard =
         : getEmptyLayout()) as Record<string, LayoutItem | DashboardEntity>,
     );
 
+    // Auto-scale legacy 12-column layouts to 24-column grid
+    const layoutItems = Object.values(layout).filter(
+      item => typeof item === 'object' && item !== null,
+    ) as LayoutItem[];
+    const isExplicit24 = (layout as any).GRID_COLUMN_COUNT === 24;
+    const hasComponentOver12 = layoutItems.some(
+      item =>
+        item.meta &&
+        typeof item.meta.width === 'number' &&
+        item.meta.width > 12,
+    );
+    const hasComponentWithWidth = layoutItems.some(
+      item =>
+        item.meta &&
+        typeof item.meta.width === 'number' &&
+        item.meta.width > 0,
+    );
+
+    if (!isExplicit24 && !hasComponentOver12 && hasComponentWithWidth) {
+      layoutItems.forEach(item => {
+        if (
+          item.meta &&
+          typeof item.meta.width === 'number' &&
+          item.meta.width > 0
+        ) {
+          item.meta.width = Math.min(GRID_COLUMN_COUNT, item.meta.width * 2);
+        }
+      });
+      (layout as any).GRID_COLUMN_COUNT = 24;
+    }
+
     // create a lookup to sync layout names with slice names
     const chartIdToLayoutId: Record<number, string> = {};
     Object.values(layout).forEach(layoutComponent => {
@@ -198,6 +230,7 @@ export const hydrateDashboard =
         slice_id: key,
         slice_url: slice.slice_url,
         slice_name: slice.slice_name,
+        localized_name: slice.localized_name,
         form_data: sliceFormData,
         viz_type: sliceFormData.viz_type,
         datasource: sliceFormData.datasource,
@@ -413,6 +446,12 @@ export const hydrateDashboard =
           // only persistent refreshFrequency will be saved to backend
           shouldPersistRefreshFrequency: false,
           css: dashboard.css || '',
+          // Display-only localized title; the canonical title lives in the
+          // header layout meta (meta.text) and is what edits/saves operate on.
+          localizedTitle: dashboard.localized_title,
+          // The canonical title this translation was resolved for, so a rename
+          // can invalidate it rather than displaying the old title's translation.
+          localizedTitleFor: dashboard.dashboard_title,
           colorNamespace: metadata?.color_namespace || null,
           colorScheme: metadata?.color_scheme || null,
           editMode: editModeOverride ?? (canEdit && editMode),
