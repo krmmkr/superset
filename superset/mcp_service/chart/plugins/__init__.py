@@ -38,6 +38,7 @@ from superset.mcp_service.chart.plugins.custom_controls import CustomControlsCha
 from superset.mcp_service.chart.plugins.custom_datepicker import (
     CustomDatePickerChartPlugin,
 )
+from superset.mcp_service.chart.plugins.funnel import FunnelChartPlugin
 from superset.mcp_service.chart.plugins.gantt import GanttChartPlugin
 from superset.mcp_service.chart.plugins.gauge import GaugeChartPlugin
 from superset.mcp_service.chart.plugins.geographic import (
@@ -46,6 +47,7 @@ from superset.mcp_service.chart.plugins.geographic import (
     WorldMapChartPlugin,
 )
 from superset.mcp_service.chart.plugins.handlebars import HandlebarsChartPlugin
+from superset.mcp_service.chart.plugins.heatmap import HeatmapChartPlugin
 from superset.mcp_service.chart.plugins.histogram import HistogramChartPlugin
 from superset.mcp_service.chart.plugins.interactive_pivot import (
     InteractivePivotChartPlugin,
@@ -73,6 +75,7 @@ register(TableChartPlugin())
 register(PieChartPlugin())
 register(SunburstChartPlugin())
 register(GaugeChartPlugin())
+register(FunnelChartPlugin())
 register(RadarChartPlugin())
 register(TreemapChartPlugin())
 register(BubbleChartPlugin())
@@ -83,6 +86,7 @@ register(HandlebarsChartPlugin())
 register(BigNumberChartPlugin())
 register(HistogramChartPlugin())
 register(BoxPlotChartPlugin())
+register(HeatmapChartPlugin())
 register(WaterfallChartPlugin())
 register(GanttChartPlugin())
 register(CustomControlsChartPlugin())
@@ -104,10 +108,12 @@ __all__ = [
     "WorldMapChartPlugin",
     "DeckScatterChartPlugin",
     "HandlebarsChartPlugin",
+    "HeatmapChartPlugin",
     "HistogramChartPlugin",
     "InteractivePivotChartPlugin",
     "MixedTimeseriesChartPlugin",
     "PieChartPlugin",
+    "FunnelChartPlugin",
     "RadarChartPlugin",
     "PivotTableChartPlugin",
     "SankeyMultiLevelChartPlugin",
