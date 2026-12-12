@@ -92,16 +92,6 @@ export const LOG_ACTIONS_SQLLAB_LOAD_TAB_STATE = 'sqllab_load_tab_state';
 export const LOG_ACTIONS_SQLLAB_SWITCH_SOUTH_PANE_TAB =
   'sqllab_switch_south_pane_tab';
 
-// Canvas -----------------------------------------------------------------------
-export const LOG_ACTIONS_CANVAS_MOUNT = 'canvas_mount';
-export const LOG_ACTIONS_CANVAS_LOAD_DEFINITION = 'canvas_load_definition';
-export const LOG_ACTIONS_CANVAS_EDIT_LAYOUT = 'canvas_edit_layout';
-export const LOG_ACTIONS_CANVAS_WRITE_LAYOUT = 'canvas_write_layout';
-export const LOG_ACTIONS_CANVAS_DRAFT_START = 'canvas_draft_start';
-export const LOG_ACTIONS_CANVAS_DRAFT_END = 'canvas_draft_end';
-export const LOG_ACTIONS_CANVAS_CHAT_PANEL = 'canvas_chat_panel';
-export const LOG_ACTIONS_CANVAS_ERROR = 'canvas_error';
-
 // Log event types --------------------------------------------------------------
 export const LOG_EVENT_TYPE_TIMING = new Set([
   LOG_ACTIONS_LOAD_CHART,
@@ -109,8 +99,6 @@ export const LOG_EVENT_TYPE_TIMING = new Set([
   LOG_ACTIONS_HIDE_BROWSER_TAB,
   LOG_ACTIONS_SQLLAB_FETCH_FAILED_QUERY,
   LOG_ACTIONS_SQLLAB_LOAD_TAB_STATE,
-  LOG_ACTIONS_CANVAS_LOAD_DEFINITION,
-  LOG_ACTIONS_CANVAS_WRITE_LAYOUT,
 ]);
 export const LOG_EVENT_TYPE_USER = new Set([
   LOG_ACTIONS_MOUNT_DASHBOARD,
