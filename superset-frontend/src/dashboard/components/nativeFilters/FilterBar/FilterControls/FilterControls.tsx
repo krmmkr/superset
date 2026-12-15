@@ -440,20 +440,13 @@ const FilterControls: FC<FilterControlsProps> = ({
     [filtersInScope, overflowedIds],
   );
 
-  const overflowedCrossFilters = useMemo(
+  const activeOverflowedFiltersInScope = useMemo(
     () =>
-      selectedCrossFilters.filter(({ emitterId, name }) =>
-        overflowedIds?.includes(`${name}${emitterId}`),
+      overflowedFiltersInScope.filter(filter =>
+        isNativeFilterWithDataMask(filter),
       ),
-    [overflowedIds, selectedCrossFilters],
+    [overflowedFiltersInScope],
   );
-
-  const activeOverflowedFiltersInScope = useMemo(() => {
-    const activeOverflowedFilters = overflowedFiltersInScope.filter(filter =>
-      isNativeFilterWithDataMask(filter),
-    );
-    return [...activeOverflowedFilters, ...overflowedCrossFilters];
-  }, [overflowedCrossFilters, overflowedFiltersInScope]);
 
   const overflowedCustomizationsInScope = useMemo(
     () =>
@@ -484,16 +477,6 @@ const FilterControls: FC<FilterControlsProps> = ({
   );
 
   const items = useMemo(() => {
-    const crossFilters = selectedCrossFilters.map(c => ({
-      // a combination of filter name and chart id to account
-      // for multiple cross filters from the same chart in the future
-      id: `${c.name}${c.emitterId}`,
-      element: rendererCrossFilter(
-        c,
-        FilterBarOrientation.Horizontal,
-        selectedCrossFilters.at(-1),
-      ),
-    }));
     const nativeFiltersInScope = filtersInScope.map((filter, index) => ({
       id: filter.id,
       element: (
@@ -508,10 +491,7 @@ const FilterControls: FC<FilterControlsProps> = ({
       ),
     }));
     const dividerItems = [];
-    if (
-      (crossFilters.length > 0 || nativeFiltersInScope.length > 0) &&
-      customizationsInScope.length > 0
-    ) {
+    if (nativeFiltersInScope.length > 0 && customizationsInScope.length > 0) {
       dividerItems.push({
         id: 'chart-customization-divider',
         element: (
@@ -572,17 +552,10 @@ const FilterControls: FC<FilterControlsProps> = ({
       };
     });
 
-    return [
-      ...chartCustomizations,
-      ...dividerItems,
-      ...crossFilters,
-      ...nativeFiltersInScope,
-    ];
+    return [...nativeFiltersInScope, ...dividerItems, ...chartCustomizations];
   }, [
     filtersInScope,
     renderer,
-    rendererCrossFilter,
-    selectedCrossFilters,
     customizationsInScope,
     theme,
     handleChartCustomizationChange,
@@ -601,16 +574,13 @@ const FilterControls: FC<FilterControlsProps> = ({
       const freshOverflowedFiltersInScope = filtersInScope.filter(({ id }) =>
         overflowedItemIds.has(id),
       );
-      const freshOverflowedCrossFilters = selectedCrossFilters.filter(
-        ({ emitterId, name }) => overflowedItemIds.has(`${name}${emitterId}`),
-      );
       const freshOverflowedCustomizationsInScope = customizationsInScope.filter(
         ({ id }) => overflowedItemIds.has(`chart-customization-${id}`),
       );
       return (
         <>
           <FiltersDropdownContent
-            overflowedCrossFilters={freshOverflowedCrossFilters}
+            overflowedCrossFilters={[]}
             filtersInScope={freshOverflowedFiltersInScope}
             filtersOutOfScope={filtersOutOfScope}
             overflowedCustomizationsInScope={
@@ -635,7 +605,6 @@ const FilterControls: FC<FilterControlsProps> = ({
     },
     [
       filtersInScope,
-      selectedCrossFilters,
       customizationsInScope,
       filtersOutOfScope,
       renderer,
@@ -650,66 +619,102 @@ const FilterControls: FC<FilterControlsProps> = ({
 
   const renderHorizontalContent = useCallback(
     () => (
-      <div
-        css={(theme: SupersetTheme) => css`
-          padding: 0 ${theme.sizeUnit * 4}px;
-          min-width: 0;
-          flex: 1;
-        `}
-      >
-        <DropdownContainer
-          items={items}
-          dropdownTriggerIcon={
-            <Icons.FilterOutlined
-              css={css`
-                && {
-                  margin-right: -4px;
-                  display: flex;
-                }
-              `}
-            />
-          }
-          dropdownTriggerText={t('More filters')}
-          dropdownTriggerCount={activeOverflowedFiltersInScope.length}
-          dropdownTriggerTooltip={
-            activeOverflowedFiltersInScope.length === 0
-              ? t('No applied filters')
-              : t(
-                  'Applied filters: %s',
-                  activeOverflowedFiltersInScope
-                    .map(filter => filter.name)
-                    .join(', '),
-                )
-          }
-          dropdownContent={
-            overflowedFiltersInScope.length ||
-            overflowedCrossFilters.length ||
-            overflowedCustomizationsInScope.length ||
-            (filtersOutOfScope.length && showCollapsePanel) ||
-            (customizationsOutOfScope.length && showCustomizationCollapsePanel)
-              ? renderDropdownContent
-              : undefined
-          }
-          ref={popoverRef}
-          onOverflowingStateChange={({ overflowed: nextOverflowedIds }) => {
-            if (
-              nextOverflowedIds.length !== overflowedIds.length ||
-              overflowedIds.reduce(
-                (a, b, i) => a || b !== nextOverflowedIds[i],
-                false,
-              )
-            ) {
-              setOverflowedIds(nextOverflowedIds);
+      <>
+        <div
+          css={(theme: SupersetTheme) => css`
+            padding: 0 ${theme.sizeUnit * 4}px;
+            min-width: 0;
+            flex: 1;
+          `}
+        >
+          <DropdownContainer
+            items={items}
+            dropdownTriggerIcon={
+              <Icons.FilterOutlined
+                css={css`
+                  && {
+                    margin-right: -4px;
+                    display: flex;
+                  }
+                `}
+              />
             }
-          }}
-        />
-      </div>
+            dropdownTriggerText={t('More filters')}
+            dropdownTriggerCount={activeOverflowedFiltersInScope.length}
+            dropdownTriggerTooltip={
+              activeOverflowedFiltersInScope.length === 0
+                ? t('No applied filters')
+                : t(
+                    'Applied filters: %s',
+                    activeOverflowedFiltersInScope
+                      .map(filter => filter.name)
+                      .join(', '),
+                  )
+            }
+            dropdownContent={
+              overflowedFiltersInScope.length ||
+              overflowedCustomizationsInScope.length ||
+              (filtersOutOfScope.length && showCollapsePanel) ||
+              (customizationsOutOfScope.length &&
+                showCustomizationCollapsePanel)
+                ? renderDropdownContent
+                : undefined
+            }
+            ref={popoverRef}
+            onOverflowingStateChange={({ overflowed: nextOverflowedIds }) => {
+              if (
+                nextOverflowedIds.length !== overflowedIds.length ||
+                overflowedIds.reduce(
+                  (a, b, i) => a || b !== nextOverflowedIds[i],
+                  false,
+                )
+              ) {
+                setOverflowedIds(nextOverflowedIds);
+              }
+            }}
+          />
+        </div>
+        {selectedCrossFilters.length > 0 && (
+          <div
+            css={(theme: SupersetTheme) => css`
+              padding: 0 ${theme.sizeUnit}px;
+              flex-shrink: 0;
+            `}
+          >
+            <DropdownContainer
+              items={[]}
+              dropdownTriggerIcon={
+                <Icons.FilterOutlined
+                  css={css`
+                    && {
+                      margin-right: -4px;
+                      display: flex;
+                    }
+                  `}
+                />
+              }
+              dropdownTriggerText={t('Cross filters')}
+              dropdownTriggerCount={selectedCrossFilters.length}
+              dropdownContent={() => (
+                <FiltersDropdownContent
+                  overflowedCrossFilters={selectedCrossFilters}
+                  filtersInScope={[]}
+                  filtersOutOfScope={[]}
+                  renderer={() => null}
+                  rendererCrossFilter={rendererCrossFilter}
+                  showCollapsePanel={false}
+                  forceRenderOutOfScope={false}
+                />
+              )}
+            />
+          </div>
+        )}
+      </>
     ),
     [
       items,
       activeOverflowedFiltersInScope,
       overflowedFiltersInScope,
-      overflowedCrossFilters,
       overflowedCustomizationsInScope,
       filtersOutOfScope,
       showCollapsePanel,
@@ -717,6 +722,8 @@ const FilterControls: FC<FilterControlsProps> = ({
       showCustomizationCollapsePanel,
       renderDropdownContent,
       overflowedIds,
+      selectedCrossFilters,
+      rendererCrossFilter,
     ],
   );
 
