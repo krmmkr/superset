@@ -28,6 +28,10 @@ import { chat, useChat } from 'src/core';
 import { LOG_ACTIONS_CANVAS_CHAT_PANEL } from 'src/logger/LogUtils';
 import { useCanvasLogger } from './useCanvasLogger';
 import CanvasGrid, { EventValues, ScopeValues } from './CanvasGrid';
+import {
+  CanvasCrossFilterBar,
+  CanvasCrossFilterContext,
+} from './crossFilters';
 import DraftBanner from './DraftBanner';
 import CanvasToolbar from './CanvasToolbar';
 import { useDraftActions } from './useDraftActions';
@@ -265,20 +269,32 @@ export default function CanvasBody({
           })}
         />
       ) : (
-        <CanvasGrid
-          canvasId={canvasId}
-          result={result}
-          values={values}
-          onValueChange={onValueChange}
-          events={events}
-          onPublish={onPublish}
-          refreshKeys={refreshKeys}
-          layout={layout}
-          editable={editable}
-          // Widgets read their data from the draft while one is open.
-          draftToken={draftToken}
-          versionUuid={versionUuid}
-        />
+        <CanvasCrossFilterContext.Provider value={values.crossFilter}>
+          <CanvasCrossFilterBar
+            values={values.crossFilter}
+            titles={result.titles}
+            onClear={nodeId => onValueChange('crossFilter', nodeId, undefined)}
+            onClearAll={() => {
+              Object.keys(values.crossFilter).forEach(nodeId =>
+                onValueChange('crossFilter', nodeId, undefined),
+              );
+            }}
+          />
+          <CanvasGrid
+            canvasId={canvasId}
+            result={result}
+            values={values}
+            onValueChange={onValueChange}
+            events={events}
+            onPublish={onPublish}
+            refreshKeys={refreshKeys}
+            layout={layout}
+            editable={editable}
+            // Widgets read their data from the draft while one is open.
+            draftToken={draftToken}
+            versionUuid={versionUuid}
+          />
+        </CanvasCrossFilterContext.Provider>
       )}
     </CanvasSelectionContext.Provider>
   );

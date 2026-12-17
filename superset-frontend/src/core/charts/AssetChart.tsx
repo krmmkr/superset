@@ -25,13 +25,15 @@
  * form data" into "this chart", and to be honest about the states in between.
  */
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  type FilterState,
   getClientErrorObject,
   isMatrixifyEnabled,
   type MatrixifyFormData,
   QueryData,
   QueryFormData,
+  type SetDataMaskHook,
   SuperChart,
   SupersetClient,
 } from '@superset-ui/core';
@@ -42,7 +44,11 @@ import { Loading } from '@superset-ui/core/components';
 import { requestChartDataResolved } from 'src/components/Chart/chartAction';
 import type { Dataset } from 'src/components/Chart/types';
 
-type AssetChartProps = chartsApi.AssetChartProps;
+type AssetChartProps = chartsApi.AssetChartProps & {
+  emitCrossFilters?: boolean;
+  filterState?: FilterState;
+  onDataMaskChange?: SetDataMaskHook;
+};
 
 /** The form data's `datasource` is `"<id>__<type>"`; anything else is none. */
 const datasourceKey = (datasource: unknown): string | undefined =>
@@ -68,12 +74,19 @@ export default function AssetChart({
   formData,
   height = '100%',
   width = '100%',
+  emitCrossFilters = false,
+  filterState,
+  onDataMaskChange,
 }: AssetChartProps) {
   const [queriesData, setQueriesData] = useState<QueryData[] | null>(null);
   const [datasource, setDatasource] = useState<Dataset | undefined>(undefined);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const fetchIdRef = useRef(0);
+  const hooks = useMemo(
+    () => (onDataMaskChange ? { setDataMask: onDataMaskChange } : undefined),
+    [onDataMaskChange],
+  );
 
   const vizType = formData?.viz_type;
   const wantedDatasource = datasourceKey(formData?.datasource);
@@ -223,6 +236,9 @@ export default function AssetChart({
             datasource={datasource}
             formData={formData as QueryFormData}
             queriesData={queriesData}
+            emitCrossFilters={emitCrossFilters}
+            filterState={filterState}
+            hooks={hooks}
             height="100%"
             width="100%"
           />

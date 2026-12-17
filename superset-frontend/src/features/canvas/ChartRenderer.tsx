@@ -16,10 +16,12 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import type { CanvasColors, CanvasRendererProps } from 'src/core/canvas/types';
 import { t } from '@apache-superset/core/translation';
 import {
+  type DataMask,
+  type FilterState,
   getClientErrorObject,
   type QueryFormData,
   type QueryObjectFilterClause,
@@ -27,6 +29,7 @@ import {
 } from '@superset-ui/core';
 import AssetChart from 'src/core/charts/AssetChart';
 import { applyDefaultFormData } from 'src/explore/store';
+import { CanvasCrossFilterContext, dataMaskToCrossFilter } from './crossFilters';
 import { globalTimeRange, runtimeFilters } from './echarts/chartData';
 import { dataFilters } from './useWidgetRows';
 import { WidgetError, WidgetSkeleton } from './WidgetStates';
@@ -159,7 +162,17 @@ const describe = async (error: unknown): Promise<string> => {
  * id and the drawing is left to `AssetChart`, which runs the chart's query.
  */
 export default function ChartRenderer(widget: CanvasRendererProps) {
-  const { props, refreshKey, colors } = widget;
+  const {
+    props,
+    refreshKey,
+    colors,
+    nodeId,
+    crossFiltersEnabled,
+    setCrossFilter,
+  } = widget;
+  const activeCrossFilters = useContext(CanvasCrossFilterContext);
+  const hasActiveCrossFilter = activeCrossFilters[nodeId] !== undefined;
+  const [filterState, setFilterState] = useState<FilterState>({});
   const chartId =
     typeof props?.chartId === 'number' && props.chartId > 0
       ? props.chartId
@@ -170,6 +183,14 @@ export default function ChartRenderer(widget: CanvasRendererProps) {
     chart?: SavedChart;
     error?: string;
   }>({});
+
+  useEffect(() => {
+    if (!hasActiveCrossFilter) {
+      setFilterState(previous =>
+        Object.keys(previous).length > 0 ? {} : previous,
+      );
+    }
+  }, [hasActiveCrossFilter]);
 
   useEffect(() => {
     if (!chartId) return undefined;
@@ -208,6 +229,17 @@ export default function ChartRenderer(widget: CanvasRendererProps) {
     [chart, chartId, filtersKey, colorsKey, refreshKey],
   );
 
+  const onDataMaskChange = useCallback(
+    (dataMask: DataMask) => {
+      if (!crossFiltersEnabled || !chart || chart.datasourceType !== 'table') {
+        return;
+      }
+      setFilterState(dataMask.filterState ?? {});
+      setCrossFilter(dataMaskToCrossFilter(dataMask, chart.datasourceId));
+    },
+    [chart, crossFiltersEnabled, setCrossFilter],
+  );
+
   if (!chartId) {
     return <WidgetError title={t('This widget names no chart.')} />;
   }
@@ -220,5 +252,14 @@ export default function ChartRenderer(widget: CanvasRendererProps) {
     );
   }
   if (!formData) return <WidgetSkeleton shape="chart" />;
-  return <AssetChart formData={formData} height="100%" width="100%" />;
+  return (
+    <AssetChart
+      formData={formData}
+      height="100%"
+      width="100%"
+      emitCrossFilters={crossFiltersEnabled}
+      filterState={filterState}
+      onDataMaskChange={crossFiltersEnabled ? onDataMaskChange : undefined}
+    />
+  );
 }

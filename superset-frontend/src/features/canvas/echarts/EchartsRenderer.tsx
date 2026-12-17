@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { useEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useRef, useState } from 'react';
 import type { CanvasRendererProps } from 'src/core/canvas/types';
 import { t } from '@apache-superset/core/translation';
 import { styled, useTheme } from '@apache-superset/core/theme';
@@ -26,6 +26,8 @@ import {
   getClientErrorObject,
 } from '@superset-ui/core';
 import { applyStructuredChrome, EchartsChromeValue } from './chrome';
+import type { DataBinding, SelectFilterValue } from './chartData';
+import { CanvasCrossFilterContext } from '../crossFilters';
 import { dataFilters, useWidgetRows } from '../useWidgetRows';
 import WithQuery from '../WithQuery';
 import { WidgetError, WidgetNoData, WidgetSkeleton } from '../WidgetStates';
@@ -54,7 +56,40 @@ const describe = async (error: unknown): Promise<string> => {
  * canvas's color scheme. ECharts is loaded on first use.
  */
 export default function EchartsRenderer(widget: CanvasRendererProps) {
-  const { props, refreshKey, colors, title } = widget;
+  const {
+    props,
+    refreshKey,
+    colors,
+    title,
+    nodeId,
+    crossFiltersEnabled,
+    setCrossFilter,
+  } = widget;
+  const activeCrossFilters = useContext(CanvasCrossFilterContext);
+  const hasActiveCrossFilter = activeCrossFilters[nodeId] !== undefined;
+  const binding = props?.dataBinding as DataBinding | undefined;
+  const selectedRef = useRef<string[]>([]);
+  const crossFilterRef = useRef({
+    enabled: crossFiltersEnabled,
+    setCrossFilter,
+    datasetId: binding?.datasetId,
+    semanticViewId: binding?.semanticViewId,
+    column: binding?.dimensions?.[0],
+  });
+  crossFilterRef.current = {
+    enabled: crossFiltersEnabled,
+    setCrossFilter,
+    datasetId: binding?.datasetId,
+    semanticViewId: binding?.semanticViewId,
+    column: binding?.dimensions?.[0],
+  };
+
+  useEffect(() => {
+    if (!hasActiveCrossFilter) {
+      selectedRef.current = [];
+    }
+  }, [hasActiveCrossFilter]);
+
   const theme = useTheme();
   const container = useRef<HTMLDivElement>(null);
   const [error, setError] = useState<string>();
@@ -108,6 +143,30 @@ export default function EchartsRenderer(widget: CanvasRendererProps) {
             ),
           ),
         );
+        instance.on('click', (params: { name?: unknown }) => {
+          const current = crossFilterRef.current;
+          if (!current.enabled || !current.column) return;
+          if (!current.datasetId && !current.semanticViewId) return;
+          const clicked =
+            params?.name !== undefined && params?.name !== null
+              ? String(params.name)
+              : '';
+          if (!clicked) return;
+          const next = selectedRef.current.includes(clicked) ? [] : [clicked];
+          selectedRef.current = next;
+          if (next.length === 0) {
+            current.setCrossFilter(undefined);
+          } else {
+            const value: SelectFilterValue = {
+              ...(current.datasetId
+                ? { datasetId: current.datasetId }
+                : { semanticViewId: current.semanticViewId }),
+              column: current.column,
+              values: next,
+            };
+            current.setCrossFilter(value);
+          }
+        });
         chart = instance;
         observer = new ResizeObserver(() => instance.resize());
         observer.observe(container.current);

@@ -196,7 +196,10 @@ export function runtimeFilters(
   filters: { value: unknown }[],
 ): RuntimeFilterValue[] {
   return filters
-    .map(filter => toRuntimeFilter(filter.value))
+    .flatMap(filter =>
+      Array.isArray(filter.value) ? filter.value : [filter.value],
+    )
+    .map(value => toRuntimeFilter(value))
     .filter((value): value is RuntimeFilterValue => value !== null);
 }
 
