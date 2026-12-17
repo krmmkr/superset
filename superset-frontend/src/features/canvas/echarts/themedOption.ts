@@ -91,7 +91,8 @@ const grid = (option: Option, theme: SupersetTheme): Option => {
     top: legendAt('top') ? edge * 2 : edge,
     right: edge,
     bottom: slider || legendAt('bottom') ? edge * 3 : edge,
-    left: 0,
+    left: theme.sizeUnit * 2,
+    containLabel: true,
     outerBoundsMode: 'same',
     outerBoundsContain: 'axisLabel',
   };

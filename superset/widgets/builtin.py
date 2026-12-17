@@ -302,7 +302,7 @@ class MetricTile(Widget):
 )
 class AgGridTable(Widget):
     controls_class = AgGridTableControls
-    behavior = QUERYING
+    behavior = INTERACTIVE_QUERYING
     schema_version = BINDING_SCHEMA_VERSION
     migrators = BINDING_MIGRATORS
     ui = WidgetUi(default_size=(12, 8))

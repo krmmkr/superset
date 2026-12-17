@@ -20,6 +20,7 @@ import {
   ComponentProps,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
@@ -74,12 +75,72 @@ import { useCanvasVersionHistory } from 'src/features/canvas/versionHistory/useC
 
 registerBuiltinRenderers();
 
-const Page = styled.div`
-  ${({ theme }) => css`
+const CANVAS_FILTERS_PARAM = 'canvas_filters';
+
+function readUrlScopeValues(): ScopeValues {
+  const base = emptyScopeValues();
+  try {
+    const raw = new URLSearchParams(window.location.search).get(
+      CANVAS_FILTERS_PARAM,
+    );
+    if (!raw) return base;
+    const parsed = JSON.parse(raw) as Partial<ScopeValues>;
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      parsed.filter &&
+      typeof parsed.filter === 'object'
+    ) {
+      base.filter = parsed.filter;
+    }
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      parsed.customization &&
+      typeof parsed.customization === 'object'
+    ) {
+      base.customization = parsed.customization;
+    }
+  } catch {
+    // Ignore malformed query params and start with empty filter state.
+  }
+  return base;
+}
+
+function buildFilteredUrl(values: ScopeValues): string {
+  const url = new URL(window.location.href);
+  const hasFilters = Object.keys(values.filter).length > 0;
+  const hasCustomizations = Object.keys(values.customization).length > 0;
+  if (hasFilters || hasCustomizations) {
+    url.searchParams.set(
+      CANVAS_FILTERS_PARAM,
+      JSON.stringify({
+        ...(hasFilters ? { filter: values.filter } : {}),
+        ...(hasCustomizations ? { customization: values.customization } : {}),
+      }),
+    );
+  } else {
+    url.searchParams.delete(CANVAS_FILTERS_PARAM);
+  }
+  return url.toString();
+}
+
+const Page = styled.div<{ $fullscreen?: boolean }>`
+  ${({ theme, $fullscreen }) => css`
     padding: ${theme.sizeUnit * 6}px;
     display: flex;
     flex-direction: column;
     gap: ${theme.sizeUnit * 4}px;
+    ${
+      $fullscreen &&
+      css`
+        position: fixed;
+        inset: 0;
+        z-index: 1000;
+        overflow: auto;
+        background-color: ${theme.colorBgLayout};
+      `
+    }
   `}
 `;
 
@@ -160,10 +221,16 @@ const notFound = (
 // Interaction values have the same lifetime as the body that publishes them.
 // A version preview remounts both, so its first query cannot inherit a hidden
 // selection from the previously displayed version. Drafts keep this key.
-function CanvasBodyWithValues(
-  props: Omit<ComponentProps<typeof CanvasBody>, 'values' | 'onValueChange'>,
-) {
-  const [values, setValues] = useState<ScopeValues>(emptyScopeValues);
+function CanvasBodyWithValues({
+  onSnapshot,
+  ...props
+}: Omit<ComponentProps<typeof CanvasBody>, 'values' | 'onValueChange'> & {
+  onSnapshot?: (values: ScopeValues) => void;
+}) {
+  const [values, setValues] = useState<ScopeValues>(readUrlScopeValues);
+  useEffect(() => {
+    onSnapshot?.(values);
+  }, [onSnapshot, values]);
   const onValueChange = useCallback(
     (kind: ScopeKind, nodeId: string, value: unknown) => {
       setValues(previous => {
@@ -193,15 +260,73 @@ function CanvasContent({ id }: { id: number }) {
   );
   const [historyOpen, setHistoryOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
+  const [fullscreen, setFullscreen] = useState(false);
+  const [manualRefresh, setManualRefresh] = useState(0);
+  const valuesRef = useRef<ScopeValues>(emptyScopeValues());
   const { addDangerToast, addSuccessToast } = useToasts();
   // The header's right-hand side, handed to the body so its toolbar lands on
   // the title row. State rather than a ref: the body renders into the node, so
   // it has to re-render once the node exists.
   const [toolbarSlot, setToolbarSlot] = useState<HTMLDivElement | null>(null);
   const [events, setEvents] = useState<EventValues>({});
-  const refreshKeys = useCanvasRefresh(
+  const autoRefreshKeys = useCanvasRefresh(
     state.status === 'complete' ? state.result.definition : undefined,
   );
+  const refreshKeys = useMemo(() => {
+    if (manualRefresh === 0) return autoRefreshKeys;
+    const nodeIds =
+      state.status === 'complete'
+        ? Object.keys(state.result.definition.nodes)
+        : [];
+    const next: Record<string, number> = { ...autoRefreshKeys };
+    nodeIds.forEach(nodeId => {
+      next[nodeId] = (next[nodeId] ?? 0) + manualRefresh;
+    });
+    return next;
+  }, [autoRefreshKeys, manualRefresh, state]);
+
+  useEffect(() => {
+    const onFullscreenChange = () => {
+      if (!document.fullscreenElement) setFullscreen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setFullscreen(false);
+    };
+    document.addEventListener('fullscreenchange', onFullscreenChange);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFullscreenChange);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, []);
+
+  const toggleFullscreen = useCallback(() => {
+    setFullscreen(previous => {
+      const next = !previous;
+      if (next) {
+        document.documentElement.requestFullscreen?.().catch(() => {});
+      } else if (document.fullscreenElement) {
+        document.exitFullscreen?.().catch(() => {});
+      }
+      return next;
+    });
+  }, []);
+
+  const copyFilteredLink = useCallback(() => {
+    const url = buildFilteredUrl(valuesRef.current);
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard
+        .writeText(url)
+        .then(() => addSuccessToast(t('Filtered link copied to clipboard')))
+        .catch(() => addDangerToast(t('Could not copy link to clipboard')));
+    } else {
+      addDangerToast(t('Clipboard is not available in this browser'));
+    }
+  }, [addDangerToast, addSuccessToast]);
+
+  const handleValuesSnapshot = useCallback((snapshot: ScopeValues) => {
+    valuesRef.current = snapshot;
+  }, []);
 
   const onPublish = useCallback(
     (kind: string, nodeId: string, value: unknown) => {
@@ -359,22 +484,49 @@ function CanvasContent({ id }: { id: number }) {
   const editing =
     Boolean(draft.token) &&
     !(state.draftToken === draft.token && state.refreshFailed === 'gone');
-  const menuItems: MenuItem[] = history.versions
-    ? [
-        {
-          key: 'version-history',
-          label: (
-            <span data-test="canvas-version-history-button">
-              {t('Version history')}
-            </span>
-          ),
-          onClick: () => setHistoryOpen(open => !open),
-        },
-      ]
-    : [];
+  const menuItems: MenuItem[] = [
+    {
+      key: 'refresh-all',
+      label: (
+        <span data-test="canvas-refresh-all-button">{t('Refresh all')}</span>
+      ),
+      onClick: () => setManualRefresh(count => count + 1),
+    },
+    {
+      key: 'copy-filtered-link',
+      label: (
+        <span data-test="canvas-copy-link-button">
+          {t('Copy filtered link')}
+        </span>
+      ),
+      onClick: copyFilteredLink,
+    },
+    {
+      key: 'fullscreen',
+      label: (
+        <span data-test="canvas-fullscreen-button">
+          {fullscreen ? t('Exit fullscreen') : t('Fullscreen')}
+        </span>
+      ),
+      onClick: toggleFullscreen,
+    },
+    ...(history.versions
+      ? [
+          {
+            key: 'version-history',
+            label: (
+              <span data-test="canvas-version-history-button">
+                {t('Version history')}
+              </span>
+            ),
+            onClick: () => setHistoryOpen(open => !open),
+          },
+        ]
+      : []),
+  ];
   return (
     <CrudThemeProvider theme={metadata.result?.theme}>
-      <Page data-test="canvas-page">
+      <Page $fullscreen={fullscreen} data-test="canvas-page">
         <Header>
           <Heading>
             <TitleRow>
@@ -447,6 +599,7 @@ function CanvasContent({ id }: { id: number }) {
         )}
         <CanvasBodyWithValues
           key={`${id}:${preview?._version.version_uuid ?? 'current'}`}
+          onSnapshot={handleValuesSnapshot}
           canvasId={id}
           result={shown}
           reload={reload}

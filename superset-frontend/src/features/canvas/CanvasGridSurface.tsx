@@ -343,7 +343,9 @@ const EmptyDrop = styled.div<{ $active: boolean }>`
   `}
 `;
 
-const Grid = styled.div<GridMetrics & { heldHeight?: number; $fill?: boolean }>`
+const Grid = styled.div<
+  GridMetrics & { heldHeight?: number; $fill?: boolean; $responsive?: boolean }
+>`
   display: grid;
   /* So an empty container's invitation can cover it. Safe: the handles and a
      widget's controls anchor to their own cell, which is positioned. */
@@ -404,6 +406,20 @@ const Grid = styled.div<GridMetrics & { heldHeight?: number; $fill?: boolean }>`
      * because that is when there is anything above to anchor to.
      */
     overflow-anchor: none;
+  `}
+  ${({ $responsive }) =>
+    $responsive &&
+    `
+    @media (max-width: 768px) {
+      grid-template-columns: minmax(0, 1fr);
+      grid-auto-rows: auto;
+
+      > [data-test='canvas-node'] {
+        grid-column: 1 / -1 !important;
+        grid-row: auto !important;
+        min-height: 240px;
+      }
+    }
   `}
 `;
 
@@ -2143,6 +2159,7 @@ export default function CanvasGridSurface({
       rowUnit={rowUnit}
       heldHeight={gesture?.heldHeight}
       $fill={depth > 0}
+      $responsive={!editable && depth === 0}
       // The root grid's own space is the canvas's background: a click that
       // reaches it is a click on nothing, and lets the selection go. Only the
       // root -- a click on a container's empty space is a click on that

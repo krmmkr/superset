@@ -16,7 +16,7 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { useMemo } from 'react';
+import { useContext, useEffect, useMemo, useState } from 'react';
 import type { CanvasRendererProps } from 'src/core/canvas/types';
 import { css, styled, useTheme } from '@apache-superset/core/theme';
 import {
@@ -31,6 +31,8 @@ import {
   Tooltip,
   Typography,
 } from '@superset-ui/core/components';
+import { CanvasCrossFilterContext } from './crossFilters';
+import type { DataBinding, SelectFilterValue } from './echarts/chartData';
 import { dataFilters, useWidgetRows } from './useWidgetRows';
 import WithQuery from './WithQuery';
 import { WidgetError, WidgetNoData, WidgetSkeleton } from './WidgetStates';
@@ -165,12 +167,31 @@ export function columnNumberFormatter(
 
 /** The query's rows as a table; `columnDefs` picks and names the columns. */
 export function TableRenderer(widget: Props) {
-  const { props, refreshKey } = widget;
+  const { props, refreshKey, nodeId, crossFiltersEnabled, setCrossFilter } =
+    widget;
+  const theme = useTheme();
+  const activeCrossFilters = useContext(CanvasCrossFilterContext);
+  const hasActiveCrossFilter = activeCrossFilters[nodeId] !== undefined;
+  const [selectedValue, setSelectedValue] = useState<string | undefined>(
+    undefined,
+  );
+  useEffect(() => {
+    if (!hasActiveCrossFilter) {
+      setSelectedValue(undefined);
+    }
+  }, [hasActiveCrossFilter]);
+
   const filters = dataFilters(widget);
   const { rows, loading, error, query, language, datasource, retry } =
     useWidgetRows(widget, filters, refreshKey);
   const defs = (props?.columnDefs ?? []) as ColumnDef[];
-  const binding = props?.dataBinding;
+  const binding = props?.dataBinding as DataBinding | undefined;
+  const primaryDimension = binding?.dimensions?.[0];
+  const canCrossFilter =
+    crossFiltersEnabled &&
+    Boolean(primaryDimension) &&
+    Boolean(binding?.datasetId || binding?.semanticViewId);
+
   const columns = useMemo(() => {
     const fields = defs.length
       ? defs.filter(def => def.field)
@@ -206,6 +227,41 @@ export function TableRenderer(widget: Props) {
         size={TableSize.Small}
         usePagination={false}
         sticky
+        onRow={
+          canCrossFilter && primaryDimension
+            ? record => {
+                const raw = record[primaryDimension];
+                const cellVal =
+                  raw !== undefined && raw !== null ? String(raw) : '';
+                const isSelected = Boolean(cellVal) && cellVal === selectedValue;
+                return {
+                  onClick: () => {
+                    if (!cellVal) return;
+                    const next = isSelected ? undefined : cellVal;
+                    setSelectedValue(next);
+                    if (!next) {
+                      setCrossFilter(undefined);
+                    } else {
+                      const filter: SelectFilterValue = {
+                        ...(binding?.datasetId
+                          ? { datasetId: binding.datasetId }
+                          : { semanticViewId: binding?.semanticViewId }),
+                        column: primaryDimension,
+                        values: [next],
+                      };
+                      setCrossFilter(filter);
+                    }
+                  },
+                  style: {
+                    cursor: 'pointer',
+                    ...(isSelected
+                      ? { backgroundColor: theme.colorPrimaryBg }
+                      : {}),
+                  },
+                };
+              }
+            : undefined
+        }
       />
     </WithQuery>
   );
