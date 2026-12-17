@@ -637,7 +637,7 @@ class _Converter:
                 "layout": layout,
                 "parent": bar_id,
             }
-        if filter_type == "filter_time":
+        if filter_type in ("filter_time", "filter_datetime"):
             # A dashboard's time range filter names no column: it reaches each
             # chart's own time column, which the canvas filter does too when
             # it has no dataset and column.

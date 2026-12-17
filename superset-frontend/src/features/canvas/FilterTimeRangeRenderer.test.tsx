@@ -23,7 +23,7 @@ import type { CanvasRendererProps } from 'src/core/canvas/types';
 import FilterTimeRangeRenderer from './FilterTimeRangeRenderer';
 
 jest.mock(
-  'src/explore/components/controls/DateFilterControl',
+  './CanvasDateTimeFilterControl',
   () =>
     ({
       value,

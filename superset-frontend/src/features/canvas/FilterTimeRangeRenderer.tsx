@@ -20,7 +20,7 @@ import { useEffect, useState } from 'react';
 import type { CanvasRendererProps } from 'src/core/canvas/types';
 import { NO_TIME_RANGE, getExtensionsRegistry } from '@superset-ui/core';
 import { t } from '@apache-superset/core/translation';
-import DateFilterControl from 'src/explore/components/controls/DateFilterControl';
+import CanvasDateTimeFilterControl from './CanvasDateTimeFilterControl';
 import {
   filterSourceOf,
   type DataSource,
@@ -44,7 +44,7 @@ function FilterTimeRange({
   // deployment's replacement control applies here too.
   const DateFilterComponent =
     getExtensionsRegistry().get('filter.dateFilterControl') ??
-    DateFilterControl;
+    CanvasDateTimeFilterControl;
   const [timeRange, setTimeRange] = useState(() =>
     initialRange(props?.defaultTimeRange),
   );
