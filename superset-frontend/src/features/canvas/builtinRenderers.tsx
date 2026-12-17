@@ -31,7 +31,13 @@ import { useWidgetRows } from './useWidgetRows';
 import WithQuery from './WithQuery';
 import FilterSelectRenderer from './FilterSelectRenderer';
 import FilterTimeRangeRenderer from './FilterTimeRangeRenderer';
+import FilterRangeRenderer from './FilterRangeRenderer';
+import FilterTimeGrainRenderer from './FilterTimeGrainRenderer';
+import FilterGroupByRenderer from './FilterGroupByRenderer';
 import FilterBarRenderer from './FilterBarRenderer';
+import KpiCardRenderer from './KpiCardRenderer';
+import CalloutRenderer from './CalloutRenderer';
+import LinkBarRenderer from './LinkBarRenderer';
 import { WidgetError, WidgetSkeleton } from './WidgetStates';
 import getBootstrapData from 'src/utils/getBootstrapData';
 
@@ -242,10 +248,16 @@ export const BUILTIN_RENDERERS: Record<string, ComponentType<Props>> = {
   'filter.bar': FilterBarRenderer,
   'filter.select': FilterSelectRenderer,
   'filter.time_range': FilterTimeRangeRenderer,
+  'filter.range': FilterRangeRenderer,
+  'filter.time_grain': FilterTimeGrainRenderer,
+  'filter.group_by': FilterGroupByRenderer,
   markdown: MarkdownRenderer,
+  callout: CalloutRenderer,
+  'link-bar': LinkBarRenderer,
   echarts: EchartsRenderer,
   chart: ChartRenderer,
   'metric-tile': MetricTileRenderer,
+  'kpi-card': KpiCardRenderer,
   'ag-grid-table': TableRenderer,
 };
 

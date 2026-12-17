@@ -30,7 +30,13 @@ import {
 import AssetChart from 'src/core/charts/AssetChart';
 import { applyDefaultFormData } from 'src/explore/store';
 import { CanvasCrossFilterContext, dataMaskToCrossFilter } from './crossFilters';
-import { globalTimeRange, runtimeFilters } from './echarts/chartData';
+import {
+  activeGroupBy,
+  activeTimeGrain,
+  globalTimeRange,
+  runtimeFilters,
+  type TimeGrain,
+} from './echarts/chartData';
 import { dataFilters } from './useWidgetRows';
 import { WidgetError, WidgetSkeleton } from './WidgetStates';
 
@@ -89,11 +95,24 @@ export function chartFilters(
   if (chart.datasourceType !== 'table') return [];
   return runtimeFilters(filters)
     .filter(filter => filter.datasetId === chart.datasourceId)
-    .map((filter): QueryObjectFilterClause =>
-      'timeRange' in filter
-        ? { col: filter.column, op: 'TEMPORAL_RANGE', val: filter.timeRange }
-        : { col: filter.column, op: 'IN', val: filter.values },
-    );
+    .flatMap((filter): QueryObjectFilterClause[] => {
+      if ('timeRange' in filter) {
+        return [
+          { col: filter.column, op: 'TEMPORAL_RANGE', val: filter.timeRange },
+        ];
+      }
+      if ('values' in filter) {
+        return [{ col: filter.column, op: 'IN', val: filter.values }];
+      }
+      const clauses: QueryObjectFilterClause[] = [];
+      if (filter.min !== undefined) {
+        clauses.push({ col: filter.column, op: '>=', val: filter.min });
+      }
+      if (filter.max !== undefined) {
+        clauses.push({ col: filter.column, op: '<=', val: filter.max });
+      }
+      return clauses;
+    });
 }
 
 /**
@@ -115,7 +134,15 @@ export function chartFormData(
     chartId,
     colors,
     timeRange,
-  }: { chartId?: number; colors?: CanvasColors; timeRange?: string } = {},
+    timeGrain,
+    groupBy,
+  }: {
+    chartId?: number;
+    colors?: CanvasColors;
+    timeRange?: string;
+    timeGrain?: TimeGrain;
+    groupBy?: string[];
+  } = {},
 ): QueryFormData {
   const saved = applyDefaultFormData({
     ...chart.params,
@@ -131,6 +158,10 @@ export function chartFormData(
       ? (saved.label_colors as Record<string, string>)
       : {};
   const labelColors = colors?.labelColors ?? {};
+  const existingCustom =
+    extra.custom_form_data && typeof extra.custom_form_data === 'object'
+      ? (extra.custom_form_data as Record<string, unknown>)
+      : {};
   return {
     ...saved,
     ...(chartId ? { slice_id: chartId } : {}),
@@ -143,6 +174,10 @@ export function chartFormData(
       ...(filters.length ? { filters } : {}),
       ...(timeRange && !filters.some(({ op }) => op === 'TEMPORAL_RANGE')
         ? { time_range: timeRange }
+        : {}),
+      ...(timeGrain ? { time_grain_sqla: timeGrain } : {}),
+      ...(groupBy?.length
+        ? { custom_form_data: { ...existingCustom, groupby: groupBy } }
         : {}),
     },
   } as QueryFormData;
@@ -211,9 +246,19 @@ export default function ChartRenderer(widget: CanvasRendererProps) {
 
   const filters = dataFilters(widget);
   const timeRange = globalTimeRange(filters);
-  const filtersKey = JSON.stringify([runtimeFilters(filters), timeRange]);
   const colorsKey = JSON.stringify(colors ?? null);
+  const timeGrain = activeTimeGrain(widget.customizations);
   const chart = state.chartId === chartId ? state.chart : undefined;
+  const groupBy =
+    chart && chart.datasourceType === 'table'
+      ? activeGroupBy(widget.customizations, chart.datasourceId)
+      : undefined;
+  const filtersKey = JSON.stringify([
+    runtimeFilters(filters),
+    timeRange,
+    timeGrain,
+    groupBy,
+  ]);
   // Identity is the signal `AssetChart` queries on: a new object per filter
   // change or refresh, the same one otherwise.
   const formData = useMemo(
@@ -223,6 +268,8 @@ export default function ChartRenderer(widget: CanvasRendererProps) {
             chartId,
             colors,
             timeRange,
+            timeGrain,
+            groupBy,
           })
         : null,
     // eslint-disable-next-line react-hooks/exhaustive-deps

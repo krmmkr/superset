@@ -154,9 +154,76 @@ export function globalTimeRange(
   return found;
 }
 
+/**
+ * The value a `filter.range` widget publishes to the widgets in its scope,
+ * on its dataset (`datasetId`) or semantic view (`semanticViewId`).
+ */
+export interface RangeFilterValue {
+  datasetId?: number;
+  semanticViewId?: number;
+  column: string;
+  min?: number;
+  max?: number;
+}
+
+/** The value a `filter.time_grain` customization widget publishes. */
+export interface TimeGrainCustomizationValue {
+  kind: 'time_grain';
+  timeGrain: TimeGrain;
+}
+
+/** The value a `filter.group_by` customization widget publishes. */
+export interface GroupByCustomizationValue {
+  kind: 'group_by';
+  datasetId?: number;
+  semanticViewId?: number;
+  columns: string[];
+}
+
+/** The active time grain customization reaching a widget, if any; last wins. */
+export function activeTimeGrain(
+  customizations: { value: unknown }[],
+): TimeGrain | undefined {
+  let found: TimeGrain | undefined;
+  customizations.forEach(({ value }) => {
+    if (!value || typeof value !== 'object') return;
+    const { kind, timeGrain } = value as Partial<TimeGrainCustomizationValue>;
+    if (kind === 'time_grain' && typeof timeGrain === 'string' && timeGrain) {
+      found = timeGrain;
+    }
+  });
+  return found;
+}
+
+/** The active dynamic group-by columns reaching a dataset chart; last wins. */
+export function activeGroupBy(
+  customizations: { value: unknown }[],
+  datasetId: number,
+): string[] | undefined {
+  let found: string[] | undefined;
+  customizations.forEach(({ value }) => {
+    if (!value || typeof value !== 'object') return;
+    const {
+      kind,
+      datasetId: targetDatasetId,
+      columns,
+    } = value as Partial<GroupByCustomizationValue>;
+    if (
+      kind === 'group_by' &&
+      targetDatasetId === datasetId &&
+      Array.isArray(columns) &&
+      columns.length > 0
+    ) {
+      found = columns;
+    }
+  });
+  return found;
+}
+
 /** A filter value sent with a widget's data request: always on a column. */
 export type RuntimeFilterValue =
   | SelectFilterValue
+  | RangeFilterValue
   | (TimeRangeFilterValue & { column: string });
 
 type FilterSource = { datasetId: number } | { semanticViewId: number };
@@ -183,9 +250,20 @@ const toRuntimeFilter = (value: unknown): RuntimeFilterValue | null => {
     return values.length ? { ...source, values } : null;
   }
   const { timeRange } = value as Partial<TimeRangeFilterValue>;
-  return typeof timeRange === 'string' && timeRange
-    ? { ...source, timeRange }
-    : null;
+  if (typeof timeRange === 'string' && timeRange) {
+    return { ...source, timeRange };
+  }
+  const { min, max } = value as Partial<RangeFilterValue>;
+  const hasMin = typeof min === 'number' && Number.isFinite(min);
+  const hasMax = typeof max === 'number' && Number.isFinite(max);
+  if (hasMin || hasMax) {
+    return {
+      ...source,
+      ...(hasMin ? { min } : {}),
+      ...(hasMax ? { max } : {}),
+    };
+  }
+  return null;
 };
 
 /**
@@ -291,6 +369,7 @@ export async function fetchPlacementData({
   versionUuid,
   filters,
   grained,
+  timeGrain,
 }: {
   canvasId: number;
   placementId: string;
@@ -300,6 +379,8 @@ export async function fetchPlacementData({
   filters: RuntimeFilterValue[];
   /** The binding's grained column, to label its periods. */
   grained?: { column: string; grain: TimeGrain };
+  /** Optional runtime time grain override from a `filter.time_grain` widget. */
+  timeGrain?: TimeGrain;
 }): Promise<PlacementData> {
   const headers = {
     ...(draftToken ? { [DRAFT_TOKEN_HEADER]: draftToken } : {}),
@@ -310,7 +391,10 @@ export async function fetchPlacementData({
       placementId,
     )}/data`,
     headers,
-    jsonPayload: { runtime_filters: filters },
+    jsonPayload: {
+      runtime_filters: filters,
+      ...(timeGrain ? { time_grain: timeGrain } : {}),
+    },
   });
   const dataset = json?.result?.datasets?.[0];
   const coltypes = dataset?.coltypes ?? {};

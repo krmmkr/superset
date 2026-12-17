@@ -1049,3 +1049,213 @@ class GroupControls(BaseModel):
         title="Title",
         description="Optional heading shown above the group.",
     )
+
+
+class FilterRangeControls(SourceControls):
+    """Controls for the ``filter.range`` numeric range filter widget."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    column: str = Field(
+        default="",
+        title="Column",
+        description="The numeric column (or semantic dimension) this filter constrains.",
+        json_schema_extra={
+            "x-dynamic": True,
+            "x-dependsOn": ["datasetId", "semanticViewId"],
+        },
+    )
+    min_value: float | None = Field(
+        default=None,
+        alias="minValue",
+        title="Minimum bound",
+        description="Optional lower bound for the input control.",
+    )
+    max_value: float | None = Field(
+        default=None,
+        alias="maxValue",
+        title="Maximum bound",
+        description="Optional upper bound for the input control.",
+    )
+    default_min: float | None = Field(
+        default=None,
+        alias="defaultMin",
+        title="Default minimum",
+        description="Optional starting lower bound applied when the canvas opens.",
+    )
+    default_max: float | None = Field(
+        default=None,
+        alias="defaultMax",
+        title="Default maximum",
+        description="Optional starting upper bound applied when the canvas opens.",
+    )
+    step: float | None = Field(
+        default=None,
+        gt=0,
+        title="Step",
+        description="Optional numeric increment for the range inputs.",
+    )
+
+
+class FilterTimeGrainControls(BaseModel):
+    """Controls for the ``filter.time_grain`` customization widget."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    default_grain: TimeGrainName | None = Field(
+        default=None,
+        alias="defaultGrain",
+        title="Default time grain",
+        description=(
+            "Starting time grain applied when the canvas opens "
+            "(PT1H, P1D, P1W, P1M, P3M, P1Y)."
+        ),
+    )
+    options: list[TimeGrainName] | None = Field(
+        default=None,
+        title="Allowed grains",
+        description="Optional subset of time grains to offer; empty offers all grains.",
+    )
+
+
+class FilterGroupByControls(SourceControls):
+    """Controls for the ``filter.group_by`` dynamic group-by customization widget."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    options: list[str] = Field(
+        default_factory=list,
+        title="Columns",
+        description="Candidate columns the viewer may group charts by.",
+        json_schema_extra={
+            "x-dynamic": True,
+            "x-dependsOn": ["datasetId", "semanticViewId"],
+        },
+    )
+    default_columns: list[str] = Field(
+        default_factory=list,
+        alias="defaultColumns",
+        title="Default columns",
+        description="Columns selected when the canvas opens.",
+    )
+    multi_select: bool = Field(
+        default=True,
+        alias="multiSelect",
+        title="Allow multiple columns",
+        description="Whether the viewer may pick more than one group-by column.",
+    )
+
+
+class KpiCardControls(BaseModel):
+    """Controls for the ``kpi-card`` widget: headline KPI with optional delta and sparkline."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    data_binding: DataBinding | None = Field(
+        default=None,
+        alias="dataBinding",
+        title="Data binding",
+        description=(
+            "Query binding providing the primary metric, optional comparison "
+            "metric, and optional time/category series for a sparkline."
+        ),
+    )
+    metric: str | None = Field(
+        default=None,
+        title="Primary metric",
+        description="Row key for the headline value; defaults to the first metric.",
+    )
+    comparison_metric: str | None = Field(
+        default=None,
+        alias="comparisonMetric",
+        title="Comparison metric",
+        description="Optional second metric column used to compute a percentage delta.",
+    )
+    sparkline_dimension: str | None = Field(
+        default=None,
+        alias="sparklineDimension",
+        title="Sparkline dimension",
+        description="Optional dimension column used to plot an inline sparkline.",
+    )
+    format: str | None = Field(
+        default=None,
+        title="Number format",
+        description="Optional D3 number format string, e.g. `$,.0f` or `.1%`.",
+    )
+    subtitle: str | None = Field(
+        default=None,
+        title="Subtitle",
+        description="Optional muted caption shown under the headline value.",
+    )
+    higher_is_better: bool = Field(
+        default=True,
+        alias="higherIsBetter",
+        title="Higher is better",
+        description="Controls whether a positive delta renders in green or red.",
+    )
+
+
+class CalloutControls(BaseModel):
+    """Controls for the ``callout`` banner / section-header widget."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    title: str | None = Field(
+        default=None,
+        title="Title",
+        description="Optional heading shown at the top of the callout.",
+    )
+    content: str = Field(
+        default="",
+        title="Content",
+        description=(
+            "Body text (supports `{{column}}` placeholders when `dataBinding` is set)."
+        ),
+    )
+    variant: Literal["info", "success", "warning", "error", "neutral"] = Field(
+        default="info",
+        title="Variant",
+        description="Semantic accent style of the callout banner.",
+    )
+    data_binding: DataBinding | None = Field(
+        default=None,
+        alias="dataBinding",
+        title="Data binding",
+        description="Optional query binding supplying values for `{{column}}` templates.",
+    )
+
+
+class LinkBarItem(BaseModel):
+    """One navigation button in a ``link-bar`` widget."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    label: str = Field(min_length=1, max_length=120, title="Label")
+    url: str = Field(min_length=1, max_length=2000, title="URL")
+    variant: Literal["default", "primary", "link"] = Field(
+        default="default",
+        title="Style",
+    )
+    open_in_new_tab: bool = Field(
+        default=False,
+        alias="openInNewTab",
+        title="Open in new tab",
+    )
+
+
+class LinkBarControls(BaseModel):
+    """Controls for the ``link-bar`` navigation widget."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    items: list[LinkBarItem] = Field(
+        default_factory=list,
+        max_length=20,
+        title="Links",
+        description="Buttons shown in the navigation bar.",
+    )
+    align: Literal["left", "center", "right"] = Field(
+        default="left",
+        title="Alignment",
+        description="Horizontal alignment of the link buttons.",
+    )

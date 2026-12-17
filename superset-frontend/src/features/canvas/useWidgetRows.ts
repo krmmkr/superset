@@ -29,11 +29,13 @@ import { t } from '@apache-superset/core/translation';
 import { getClientErrorObject } from '@superset-ui/core';
 import { LOG_ACTIONS_CANVAS_ERROR } from 'src/logger/LogUtils';
 import {
+  activeTimeGrain,
   DataBinding,
   datasourceOf,
   fetchPlacementData,
   PlacementData,
   runtimeFilters,
+  type TimeGrain,
 } from './echarts/chartData';
 import { useCanvasLogger } from './useCanvasLogger';
 
@@ -54,11 +56,14 @@ export interface WidgetRows extends PlacementData {
 }
 
 /** The column the server groups by the grain: the first non-empty dimension. */
-function grainedColumn(binding: DataBinding | undefined) {
+function grainedColumn(
+  binding: DataBinding | undefined,
+  overrideGrain?: TimeGrain,
+) {
   const column = binding?.dimensions?.find(Boolean);
-  return binding?.timeGrain && column
-    ? { column, grain: binding.timeGrain }
-    : undefined;
+  const grain =
+    binding?.timeGrain && overrideGrain ? overrideGrain : binding?.timeGrain;
+  return grain && column ? { column, grain } : undefined;
 }
 
 /** Restrict the shared normalizer to server responses and fixed transport errors. */
@@ -101,7 +106,10 @@ export function useWidgetRows(
     canvasId,
     nodeId,
     props,
-  }: Pick<CanvasRendererProps, 'canvasId' | 'nodeId' | 'props'>,
+    customizations,
+  }: Pick<CanvasRendererProps, 'canvasId' | 'nodeId' | 'props'> & {
+    customizations?: FilterValue[];
+  },
   filters: FilterValue[],
   refreshKey: number,
 ): WidgetRows {
@@ -115,6 +123,9 @@ export function useWidgetRows(
   const datasource = datasourceOf(binding);
   const bound = Boolean(datasource);
   const selected = runtimeFilters(filters);
+  const overrideGrain = activeTimeGrain(customizations ?? []);
+  const effectiveGrain =
+    binding?.timeGrain && overrideGrain ? overrideGrain : undefined;
   // The binding is in the key so an edit refetches; the server reads it from
   // the stored definition.
   const key = JSON.stringify([
@@ -122,6 +133,7 @@ export function useWidgetRows(
     nodeId,
     binding ?? null,
     selected,
+    effectiveGrain ?? null,
     draftToken ?? null,
     versionUuid ?? null,
   ]);
@@ -151,7 +163,8 @@ export function useWidgetRows(
       draftToken,
       versionUuid,
       filters: selected,
-      grained: grainedColumn(binding),
+      grained: grainedColumn(binding, overrideGrain),
+      timeGrain: effectiveGrain,
     })
       .then(data => {
         if (!cancelled) {

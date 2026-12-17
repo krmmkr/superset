@@ -45,12 +45,18 @@ from superset.utils.core import FilterOperator
 from superset.widgets.controls import (
     AgGridTableControls,
     BindingFilter,
+    CalloutControls,
     ChartControls,
     EchartsControls,
     FilterBarControls,
+    FilterGroupByControls,
+    FilterRangeControls,
     FilterSelectControls,
+    FilterTimeGrainControls,
     FilterTimeRangeControls,
     GroupControls,
+    KpiCardControls,
+    LinkBarControls,
     MarkdownControls,
     MetricTileControls,
     TabControls,
@@ -62,10 +68,10 @@ if TYPE_CHECKING:
     from superset.connectors.sqla.models import SqlaTable
     from superset.models.slice import Slice
 
-# A widget that queries data takes runtime filters. No built-in renderer emits
-# a cross-filter yet, so none declares ``emits_filters``: agents read it as a
-# promise.
+# A widget that queries data takes runtime filters; chart and echarts widgets
+# also emit cross-filters when clicked.
 QUERYING = WidgetBehavior(filterable=True)
+INTERACTIVE_QUERYING = WidgetBehavior(filterable=True, emits_filters=True)
 
 logger = logging.getLogger(__name__)
 
@@ -221,7 +227,7 @@ class Echarts(Widget):
     """
 
     controls_class = EchartsControls
-    behavior = QUERYING
+    behavior = INTERACTIVE_QUERYING
     schema_version = BINDING_SCHEMA_VERSION
     migrators = BINDING_MIGRATORS
     ui = WidgetUi(default_size=(12, 8))
@@ -335,7 +341,7 @@ class Chart(Widget):
             "choices are not enumerated here."
         ),
     }
-    behavior = QUERYING
+    behavior = INTERACTIVE_QUERYING
     ui = WidgetUi(default_size=(12, 8))
 
     MAX_CHART_CHOICES: ClassVar[int] = 500
@@ -668,7 +674,16 @@ class FilterBar(Widget):
     behavior = WidgetBehavior(
         container=True,
         grid_columns=24,
-        accepted_children=frozenset({"filter.select", "filter.time_range", "markdown"}),
+        accepted_children=frozenset(
+            {
+                "filter.select",
+                "filter.time_range",
+                "filter.range",
+                "filter.time_grain",
+                "filter.group_by",
+                "markdown",
+            }
+        ),
         # Filters in the bar drive the canvas, not just the bar.
         bounds_filter_scope=False,
         structural=True,
@@ -723,3 +738,87 @@ class Group(Widget):
     # to exactly its children's rows, the title pushes them down by its own
     # height, and the last row is drawn outside the group's box.
     ui = WidgetUi(default_size=(24, 6), chrome_rows=1)
+
+
+@widget(
+    widget_type="filter.range",
+    name="Numeric range filter",
+    description="A numeric min/max filter on one dataset column or semantic dimension.",
+)
+class FilterRange(Widget):
+    controls_class = FilterRangeControls
+    behavior = WidgetBehavior(filter=True)
+    ui = WidgetUi(default_size=(6, 2))
+    enrichers: ClassVar[dict[str, EnricherFn]] = {
+        "datasetId": FilterSelect._populate_datasets,
+        "semanticViewId": FilterSelect._populate_semantic_views,
+        "semanticSelectionVersion": _populate_selection_version,
+        "column": FilterSelect._populate_columns,
+    }
+
+
+@widget(
+    widget_type="filter.time_grain",
+    name="Time grain switcher",
+    description=(
+        "Changes the time grain (Hour, Day, Week, Month, Quarter, Year) for "
+        "charts in its customization scope."
+    ),
+)
+class FilterTimeGrain(Widget):
+    controls_class = FilterTimeGrainControls
+    behavior = WidgetBehavior(customization=True)
+    ui = WidgetUi(default_size=(4, 2))
+
+
+@widget(
+    widget_type="filter.group_by",
+    name="Dynamic group-by",
+    description=(
+        "Changes the group-by columns for saved charts in its customization scope."
+    ),
+)
+class FilterGroupBy(Widget):
+    controls_class = FilterGroupByControls
+    behavior = WidgetBehavior(customization=True)
+    ui = WidgetUi(default_size=(6, 2))
+    enrichers: ClassVar[dict[str, EnricherFn]] = {
+        "datasetId": FilterSelect._populate_datasets,
+        "semanticViewId": FilterSelect._populate_semantic_views,
+        "semanticSelectionVersion": _populate_selection_version,
+    }
+
+
+@widget(
+    widget_type="kpi-card",
+    name="KPI Card",
+    description="Headline KPI metric with optional comparison delta and inline sparkline.",
+)
+class KpiCard(Widget):
+    controls_class = KpiCardControls
+    behavior = QUERYING
+    schema_version = BINDING_SCHEMA_VERSION
+    migrators = BINDING_MIGRATORS
+    ui = WidgetUi(default_size=(6, 4))
+
+
+@widget(
+    widget_type="callout",
+    name="Callout",
+    description="Semantic callout banner or section header with optional data templating.",
+)
+class Callout(Widget):
+    controls_class = CalloutControls
+    behavior = WidgetBehavior(filterable=True, structural=True)
+    ui = WidgetUi(default_size=(24, 2))
+
+
+@widget(
+    widget_type="link-bar",
+    name="Link Bar",
+    description="Horizontal row of navigation links to other canvases, dashboards, or URLs.",
+)
+class LinkBar(Widget):
+    controls_class = LinkBarControls
+    behavior = WidgetBehavior(structural=True)
+    ui = WidgetUi(default_size=(24, 1))

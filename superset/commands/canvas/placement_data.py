@@ -40,6 +40,7 @@ from superset.commands.canvas.exceptions import (
     CanvasPlacementUnboundError,
 )
 from superset.daos.canvas import CanvasDAO
+from superset.widgets.controls import TimeGrainName
 
 
 @dataclass(frozen=True)
@@ -119,18 +120,22 @@ class GetPlacementDataCommand(BaseCommand):
         runtime_filters: list[RuntimeFilter],
         draft_token: str | None = None,
         version_uuid: UUID | None = None,
+        time_grain: TimeGrainName | None = None,
     ) -> None:
         self._id_or_uuid = id_or_uuid
         self._placement_id = placement_id
         self._runtime_filters = runtime_filters
         self._draft_token = draft_token
         self._version_uuid = version_uuid
+        self._time_grain = time_grain
         self._binding: dict[str, Any] = {}
 
     def run(self) -> PlacementData:
         self.validate()
         try:
-            return run_binding(self._binding, self._runtime_filters)
+            return run_binding(
+                self._binding, self._runtime_filters, time_grain=self._time_grain
+            )
         except Exception as ex:  # pylint: disable=broad-except
             raise CanvasQueryFailedError(canvas_query_error(ex)) from ex
 

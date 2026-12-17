@@ -72,6 +72,9 @@ const NO_MARKS: Record<string, DraftChange['kind']> = {};
 const SELF_TITLED: ReadonlySet<string> = new Set([
   'filter.select',
   'filter.time_range',
+  'filter.range',
+  'filter.time_grain',
+  'filter.group_by',
 ]);
 
 /** The key the root grid's child order is reported under. */

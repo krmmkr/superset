@@ -44,6 +44,7 @@ from superset.widgets.controls import (
     FilterScalar,
     parse_binding_filters,
     parse_time_range,
+    TimeGrainName,
 )
 
 # The query object spells equality differently from the binding.
@@ -97,6 +98,8 @@ class RuntimeFilter(BaseModel):
     time_range: str | None = Field(
         default=None, alias="timeRange", min_length=1, max_length=255
     )
+    min_value: float | None = Field(default=None, alias="min")
+    max_value: float | None = Field(default=None, alias="max")
 
     @field_validator("time_range")
     @classmethod
@@ -107,10 +110,16 @@ class RuntimeFilter(BaseModel):
     def _values_or_time_range(self) -> RuntimeFilter:
         # Refused rather than read as "no filter": a misspelt key would
         # otherwise show unfiltered data under a filtered title.
-        if self.time_range is None and "values" not in self.model_fields_set:
-            raise ValueError("A filter takes values or a timeRange")
-        if self.values and self.time_range is not None:
-            raise ValueError("A filter takes either values or a timeRange, not both")
+        has_values = "values" in self.model_fields_set and bool(self.values)
+        has_time = self.time_range is not None
+        has_range = self.min_value is not None or self.max_value is not None
+        if not (has_values or has_time or has_range):
+            if "values" not in self.model_fields_set:
+                raise ValueError("A filter takes values, a timeRange, or min/max")
+        if sum(bool(x) for x in (has_values, has_time, has_range)) > 1:
+            raise ValueError(
+                "A filter takes only one of values, timeRange, or min/max"
+            )
         return self
 
     @model_validator(mode="after")
@@ -132,6 +141,7 @@ class PlacementDataRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     runtime_filters: list[RuntimeFilter] = Field(default_factory=list, max_length=100)
+    time_grain: TimeGrainName | None = Field(default=None)
 
 
 @dataclass(frozen=True)
@@ -145,19 +155,29 @@ class PlacementData:
     coltypes: dict[str, int] = field(default_factory=dict)
 
 
-def _query_filter(runtime: RuntimeFilter) -> dict[str, Any]:
+def _query_filters(runtime: RuntimeFilter) -> list[dict[str, Any]]:
     if runtime.time_range is not None:
-        return {
-            "col": runtime.column,
-            "op": "TEMPORAL_RANGE",
-            "val": runtime.time_range,
-        }
-    return {"col": runtime.column, "op": "IN", "val": runtime.values}
+        return [
+            {
+                "col": runtime.column,
+                "op": "TEMPORAL_RANGE",
+                "val": runtime.time_range,
+            }
+        ]
+    if runtime.min_value is not None or runtime.max_value is not None:
+        clauses: list[dict[str, Any]] = []
+        if runtime.min_value is not None:
+            clauses.append({"col": runtime.column, "op": ">=", "val": runtime.min_value})
+        if runtime.max_value is not None:
+            clauses.append({"col": runtime.column, "op": "<=", "val": runtime.max_value})
+        return clauses
+    return [{"col": runtime.column, "op": "IN", "val": runtime.values}]
 
 
 def query_context_payload(
     binding: dict[str, Any],
     runtime_filters: list[RuntimeFilter] | None = None,
+    time_grain: TimeGrainName | None = None,
 ) -> dict[str, Any]:
     """A chart data query context for ``binding``, narrowed by the runtime
     filters on the binding's own source."""
@@ -188,17 +208,23 @@ def query_context_payload(
         else:
             clauses = having if fixed_filter.clause == "HAVING" else where
             clauses.append(f"({fixed_filter.sql})")
-    filters.extend(
-        _query_filter(runtime)
-        for runtime in runtime_filters or []
-        if runtime.source == source and (runtime.time_range or runtime.values)
-    )
+    for runtime in runtime_filters or []:
+        if runtime.source == source and (
+            runtime.time_range
+            or runtime.values
+            or runtime.min_value is not None
+            or runtime.max_value is not None
+        ):
+            filters.extend(_query_filters(runtime))
 
     def label(metric: Any) -> Any:
         return metric.get("label") if isinstance(metric, dict) else metric
 
     columns: list[Any] = [d for d in binding.get("dimensions") or [] if d]
-    if (grain := binding.get("timeGrain")) and columns:
+    effective_grain = (
+        time_grain if (time_grain and binding.get("timeGrain")) else binding.get("timeGrain")
+    )
+    if effective_grain and columns:
         # The x-axis column as Explore sends it, so the dataset truncates it
         # to the grain and the row keeps the column's name.
         columns[0] = {
@@ -207,7 +233,7 @@ def query_context_payload(
             "sqlExpression": columns[0],
             "label": columns[0],
             "isColumnReference": True,
-            "timeGrain": grain,
+            "timeGrain": effective_grain,
         }
         # A trend reads in period order; the database keeps none.
         binding = {
@@ -323,6 +349,7 @@ def _check_semantic_view(datasource: Any, payload: dict[str, Any]) -> None:
 def run_binding(
     binding: dict[str, Any],
     runtime_filters: list[RuntimeFilter] | None = None,
+    time_grain: TimeGrainName | None = None,
 ) -> PlacementData:
     """
     Run a binding's query as the caller, through the chart data pipeline:
@@ -336,7 +363,7 @@ def run_binding(
     from superset.commands.chart.data.get_data_command import ChartDataCommand
     from superset.common.query_context_factory import QueryContextFactory
 
-    payload = query_context_payload(binding, runtime_filters)
+    payload = query_context_payload(binding, runtime_filters, time_grain=time_grain)
     schema = ChartDataQueryContextSchema()
     # Refuse a semantic view before its provider is asked for metadata, as
     # the chart data API does.
@@ -386,14 +413,18 @@ def run_binding(
         )
     # A grain the database has no expression for fails while building the SQL.
     engine_spec = getattr(query_context.datasource, "db_engine_spec", None)
+    effective_grain = (
+        time_grain
+        if (time_grain and binding.get("timeGrain"))
+        else binding.get("timeGrain")
+    )
     if (
         grained
         and engine_spec is not None
-        and (grain := binding.get("timeGrain"))
-        not in engine_spec.get_time_grain_expressions()
+        and effective_grain not in engine_spec.get_time_grain_expressions()
     ):
         raise QueryObjectValidationError(
-            f"The dataset's database has no {grain} time grain"
+            f"The dataset's database has no {effective_grain} time grain"
         )
     result = command.run()["queries"][0]
     # The query pipeline drops a filter on a column the source doesn't have

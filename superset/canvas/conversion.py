@@ -661,6 +661,52 @@ class _Converter:
                 "layout": layout,
                 "parent": bar_id,
             }
+        if filter_type == "filter_range":
+            if not isinstance(dataset_id, int) or not isinstance(column, str):
+                self.report(
+                    "unsupported_filter",
+                    f"Filter {name!r} names no dataset column; left out.",
+                    filter_id or None,
+                )
+                return None
+            props = {"datasetId": dataset_id, "column": column}
+            default = (
+                (config.get("defaultDataMask") or {}).get("filterState") or {}
+            ).get("value")
+            if isinstance(default, list) and len(default) == 2:
+                if isinstance(default[0], (int, float)):
+                    props["defaultMin"] = default[0]
+                if isinstance(default[1], (int, float)):
+                    props["defaultMax"] = default[1]
+            node_id = self.new_id(f"filter-{name}")
+            self.filter_nodes[filter_id] = node_id
+            return {
+                "id": node_id,
+                "widgetType": "filter.range",
+                "name": name,
+                "props": props,
+                "layout": layout,
+                "parent": bar_id,
+            }
+        if filter_type == "filter_timegrain":
+            props = {}
+            default = (
+                (config.get("defaultDataMask") or {}).get("filterState") or {}
+            ).get("value")
+            if isinstance(default, list) and default and isinstance(default[0], str):
+                props["defaultGrain"] = default[0]
+            elif isinstance(default, str) and default:
+                props["defaultGrain"] = default
+            node_id = self.new_id(f"filter-{name}")
+            self.filter_nodes[filter_id] = node_id
+            return {
+                "id": node_id,
+                "widgetType": "filter.time_grain",
+                "name": name,
+                "props": props,
+                "layout": layout,
+                "parent": bar_id,
+            }
         self.report(
             "unsupported_filter",
             f"Filter {name!r} of type {filter_type!r} has no canvas widget; left out.",

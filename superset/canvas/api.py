@@ -1451,7 +1451,12 @@ class CanvasRestApi(BaseSupersetModelRestApi):
             return self.response_400(message="Invalid version UUID")
         try:
             data = GetPlacementDataCommand(
-                id_or_uuid, placement_id, body.runtime_filters, token, version
+                id_or_uuid,
+                placement_id,
+                body.runtime_filters,
+                token,
+                version,
+                time_grain=body.time_grain,
             ).run()
         except CanvasQueryFailedError as ex:
             # A failing widget query otherwise leaves no backend trace at all.
