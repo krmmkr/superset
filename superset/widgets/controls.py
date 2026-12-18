@@ -1051,6 +1051,14 @@ class FilterBarControls(BaseModel):
             "the bar free for the buttons."
         ),
     )
+    sticky: bool = Field(
+        default=False,
+        title="Sticky",
+        description=(
+            "When true on a horizontal filter bar, pins the bar to the top of "
+            "the viewport while scrolling."
+        ),
+    )
 
 
 class TabsControls(BaseModel):

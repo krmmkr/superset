@@ -74,6 +74,7 @@ const LANGUAGES: SupportedLanguage[] = ['sql', 'htmlbars', 'markdown', 'json'];
 const VIEW_QUERY = 'view_query';
 const EXPAND_WIDGET = 'expand_widget';
 const DOWNLOAD_CSV = 'download_csv';
+const DOWNLOAD_PNG = 'download_png';
 const REFRESH_WIDGET = 'refresh_widget';
 const OPEN_EXPLORE = 'open_explore';
 const GROUPS = ['primary', 'secondary', 'context'] as const;
@@ -238,6 +239,7 @@ export interface WidgetMenuProps {
   title?: string;
   onExpand?: () => void;
   onRefresh?: () => void;
+  onDownloadPng?: () => void;
   /** Extension items, a group per array; see `useExtensionItems`. */
   groups?: ExtensionItem[][];
   /** Runs an extension item's command. */
@@ -246,14 +248,15 @@ export interface WidgetMenuProps {
 
 /**
  * A widget's menu: "View query" when the widget has a query, then built-in
- * actions (Expand, Download CSV, Open in Explore, Refresh) and what extensions
- * registered for its type.
+ * actions (Expand, Download CSV, Download PNG, Open in Explore, Refresh) and
+ * what extensions registered for its type.
  */
 export function WidgetMenu({
   query,
   title,
   onExpand,
   onRefresh,
+  onDownloadPng,
   groups = [],
   onCommand,
 }: WidgetMenuProps) {
@@ -280,6 +283,14 @@ export function WidgetMenu({
       key: DOWNLOAD_CSV,
       label: (
         <span data-test="download-csv-menu-item">{t('Download CSV')}</span>
+      ),
+    });
+  }
+  if (onDownloadPng) {
+    items.push({
+      key: DOWNLOAD_PNG,
+      label: (
+        <span data-test="download-png-menu-item">{t('Download PNG')}</span>
       ),
     });
   }
@@ -356,6 +367,8 @@ export function WidgetMenu({
               onRefresh?.();
             } else if (key === DOWNLOAD_CSV && query?.rows) {
               downloadRowsCsv(query.rows, title || 'canvas_widget');
+            } else if (key === DOWNLOAD_PNG) {
+              onDownloadPng?.();
             } else if (key === OPEN_EXPLORE && query?.exploreUrl) {
               window.open(query.exploreUrl, '_blank', 'noopener,noreferrer');
             }
@@ -420,8 +433,10 @@ export function HostedWidgetMenu({
   contextKeys,
   children,
 }: HostedWidgetMenuProps) {
+  const theme = useTheme();
   const [query, setQuery] = useState<WidgetQuery>();
   const [expanded, setExpanded] = useState(false);
+  const contentRef = useRef<HTMLDivElement>(null);
   const expandable =
     !container &&
     !widgetType.startsWith('filter.') &&
@@ -435,14 +450,45 @@ export function HostedWidgetMenu({
       logging.error(`Canvas widget menu command "${command}" failed`, error);
     });
   };
+  const downloadPng = useCallback(async () => {
+    const target =
+      contentRef.current?.closest<HTMLElement>(
+        '[data-test="canvas-widget-card"]',
+      ) ?? contentRef.current;
+    if (!target) return;
+    try {
+      const domToImage = (await import('dom-to-image-more')).default;
+      const dataUrl = await domToImage.toPng(target, {
+        bgcolor: theme.colorBgContainer,
+        filter: (node: Node) =>
+          !(
+            node instanceof HTMLElement &&
+            node.classList.contains('canvas-widget-controls')
+          ),
+      });
+      const anchor = document.createElement('a');
+      anchor.href = dataUrl;
+      anchor.download = `${(title || 'canvas_widget').replace(/[^a-z0-9-_]+/gi, '_')}.png`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+    } catch (error) {
+      logging.error('Canvas widget PNG download failed', error);
+    }
+  }, [theme.colorBgContainer, title]);
   return (
     <WidgetQueryContext.Provider value={setQuery}>
-      {expanded ? null : children}
+      {expanded ? null : (
+        <div ref={contentRef} style={{ height: '100%', width: '100%' }}>
+          {children}
+        </div>
+      )}
       <WidgetMenu
         query={query}
         title={title}
         onExpand={expandable ? () => setExpanded(true) : undefined}
         onRefresh={expandable ? onRefresh : undefined}
+        onDownloadPng={expandable ? downloadPng : undefined}
         groups={groups}
         onCommand={run}
       />

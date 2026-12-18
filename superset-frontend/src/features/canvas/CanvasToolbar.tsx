@@ -82,6 +82,8 @@ export interface CanvasToolbarProps {
   onTidy?: () => void;
   /** Opens the manual "+ Add widget" modal while editing a draft. */
   onAddWidget?: () => void;
+  /** Duplicates the currently selected widget in Edit mode. */
+  onDuplicateSelected?: () => void;
 }
 
 /**
@@ -104,6 +106,7 @@ export default function CanvasToolbar({
   menuItems = [],
   onTidy,
   onAddWidget,
+  onDuplicateSelected,
 }: CanvasToolbarProps) {
   const editing = Boolean(draftToken);
   const { chat: registeredChat, open: chatOpen } = useChat();
@@ -247,6 +250,18 @@ export default function CanvasToolbar({
         >
           {t('Add widget')}
         </Button>
+      )}
+      {onDuplicateSelected && (
+        <Tooltip title={t('Duplicate selected widget')}>
+          <Button
+            buttonStyle="link"
+            aria-label={t('Duplicate selected widget')}
+            disabled={saving || busy}
+            onClick={onDuplicateSelected}
+            icon={<Icons.CopyOutlined iconSize="l" />}
+            data-test="canvas-duplicate-widget"
+          />
+        </Tooltip>
       )}
       <Tooltip title={t('Undo')}>
         <Button

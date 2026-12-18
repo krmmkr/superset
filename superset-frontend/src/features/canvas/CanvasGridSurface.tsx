@@ -433,6 +433,17 @@ const GridItem = styled.div<{
     min-height: 0;
     position: relative;
     ${
+      !dragging &&
+      css`
+        &:has([data-canvas-sticky-bar='true']) {
+          position: sticky;
+          top: 0;
+          z-index: 10;
+          background-color: ${theme.colorBgLayout};
+        }
+      `
+    }
+    ${
       placement &&
       css`
         grid-column: ${placement.col} / span ${placement.colSpan};

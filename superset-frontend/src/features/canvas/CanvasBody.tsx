@@ -16,11 +16,12 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { ScopeKind } from 'src/core/canvas/types';
 import { t } from '@apache-superset/core/translation';
 import { Alert } from '@apache-superset/core/components';
+import { getClientErrorObject, SupersetClient } from '@superset-ui/core';
 import { Button, EmptyState } from '@superset-ui/core/components';
 import type { MenuItem } from '@superset-ui/core/components/Menu';
 import { useToasts } from 'src/components/MessageToasts/withToasts';
@@ -40,6 +41,7 @@ import { useDraftHistory } from './useDraftHistory';
 import { usePublishActiveCanvas } from './useActiveCanvas';
 import { useStartDraft } from './useStartDraft';
 import { useCanvasLayout } from './useCanvasLayout';
+import { DRAFT_TOKEN_HEADER } from './useCanvasDefinition';
 import {
   CanvasSelectionContext,
   useCanvasSelectionState,
@@ -203,10 +205,96 @@ export default function CanvasBody({
   });
   // A rejected write is shown at the placement its issue points at.
   const { errorAt } = layout;
-  const { select } = selection;
+  const { select, selectedId } = selection;
   useEffect(() => {
     if (errorAt) select(errorAt);
   }, [errorAt, select]);
+
+  const canDuplicateSelected = Boolean(
+    editable &&
+      draftToken &&
+      selectedId &&
+      result.definition.nodes[selectedId] &&
+      !Array.isArray(result.definition.nodes[selectedId].children),
+  );
+
+  const duplicateSelected = useCallback(async () => {
+    if (!editable || !draftToken || !selectedId) return;
+    const node = result.definition.nodes[selectedId];
+    if (!node || Array.isArray(node.children)) return;
+    const widgetType = result.widgetTypes[selectedId];
+    if (!widgetType) return;
+    const content = node.widgetId ? result.widgets?.[node.widgetId] : node;
+    const parentId =
+      Object.entries(result.definition.nodes).find(([, entry]) =>
+        entry.children?.includes(selectedId),
+      )?.[0] ?? 'root';
+    const baseTitle = result.titles?.[selectedId] || widgetType;
+    const layoutCopy: Record<string, unknown> = {};
+    if (node.layout?.colSpan !== undefined) {
+      layoutCopy.colSpan = node.layout.colSpan;
+    }
+    if (node.layout?.rowSpan !== undefined) {
+      layoutCopy.rowSpan = node.layout.rowSpan;
+    }
+    try {
+      await SupersetClient.request({
+        endpoint: '/api/v1/canvas/draft',
+        method: 'PATCH',
+        headers: { [DRAFT_TOKEN_HEADER]: draftToken },
+        jsonPayload: {
+          revision: layout.revision,
+          ops: [
+            {
+              op: 'add',
+              widgetType,
+              name: `${baseTitle} (copy)`,
+              props: content?.props ?? {},
+              layout: layoutCopy,
+              parent: parentId,
+            },
+          ],
+        },
+      });
+      addSuccessToast(t('Widget duplicated'));
+      reload();
+    } catch (response) {
+      const { error: msg } = await getClientErrorObject(response);
+      addDangerToast(
+        t('Could not duplicate widget: %s', msg || t('Unknown error')),
+      );
+    }
+  }, [
+    editable,
+    draftToken,
+    selectedId,
+    result,
+    layout.revision,
+    addSuccessToast,
+    addDangerToast,
+    reload,
+  ]);
+
+  useEffect(() => {
+    if (!canDuplicateSelected) return undefined;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== 'd') {
+        return;
+      }
+      const target = event.target as HTMLElement | null;
+      if (
+        target?.isContentEditable ||
+        target?.tagName === 'INPUT' ||
+        target?.tagName === 'TEXTAREA'
+      ) {
+        return;
+      }
+      event.preventDefault();
+      duplicateSelected();
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [canDuplicateSelected, duplicateSelected]);
   const toolbar = (
     <CanvasToolbar
       canEdit={result.canEdit}
@@ -227,6 +315,7 @@ export default function CanvasBody({
       menuItems={menuItems}
       onTidy={layout.tidy}
       onAddWidget={editable && draftToken ? () => setAddWidgetOpen(true) : undefined}
+      onDuplicateSelected={canDuplicateSelected ? duplicateSelected : undefined}
     />
   );
   return (

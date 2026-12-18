@@ -100,8 +100,10 @@ export default function FilterBarRenderer({
 }: CanvasRendererProps) {
   const manual = props?.applyMode === 'manual';
   const vertical = props?.orientation === 'vertical';
+  const sticky = !vertical && props?.sticky === true;
   const { api, dirty, apply, clearAll } = useFilterBar(manual);
   const Surface = vertical ? Panel : Bar;
+  const stickyAttr = sticky ? 'true' : undefined;
   const grid = (
     <CanvasBareCardsContext.Provider value={vertical}>
       <Grid>
@@ -113,10 +115,12 @@ export default function FilterBarRenderer({
       </Grid>
     </CanvasBareCardsContext.Provider>
   );
-  if (!api) return <Surface>{grid}</Surface>;
+  if (!api) {
+    return <Surface data-canvas-sticky-bar={stickyAttr}>{grid}</Surface>;
+  }
   return (
     <FilterBarContext.Provider value={api}>
-      <Surface>
+      <Surface data-canvas-sticky-bar={stickyAttr}>
         {grid}
         {vertical ? (
           <VerticalActions data-test="canvas-filter-bar-actions">

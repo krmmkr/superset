@@ -184,6 +184,7 @@ const Page = styled.div<{ $fullscreen?: boolean }>`
       [data-test='canvas-toolbar'],
       [data-test='canvas-share-button'],
       [data-test='canvas-editing-tag'],
+      [data-test='canvas-last-updated'],
       [data-test='canvas-filter-bar-actions'],
       .canvas-widget-controls {
         display: none !important;
@@ -229,6 +230,14 @@ const Title = styled.h1`
     font-size: ${theme.fontSizeHeading4}px;
     font-weight: ${theme.fontWeightStrong};
     line-height: ${theme.lineHeightHeading4};
+  `}
+`;
+
+const LastUpdated = styled.span`
+  ${({ theme }) => css`
+    color: ${theme.colorTextTertiary};
+    font-size: ${theme.fontSizeSM}px;
+    white-space: nowrap;
   `}
 `;
 
@@ -315,6 +324,9 @@ function CanvasContent({ id }: { id: number }) {
   const [savedCss, setSavedCss] = useState<{ id: number; css: string }>();
   const [fullscreen, setFullscreen] = useState(false);
   const [manualRefresh, setManualRefresh] = useState(0);
+  const [lastRefreshedAt, setLastRefreshedAt] = useState<Date>(
+    () => new Date(),
+  );
   const [nodeRefreshCounts, setNodeRefreshCounts] = useState<
     Record<string, number>
   >({});
@@ -328,6 +340,15 @@ function CanvasContent({ id }: { id: number }) {
   const autoRefreshKeys = useCanvasRefresh(
     state.status === 'complete' ? state.result.definition : undefined,
   );
+  const autoRefreshTick = useMemo(
+    () => Object.values(autoRefreshKeys).reduce((sum, n) => sum + n, 0),
+    [autoRefreshKeys],
+  );
+  useEffect(() => {
+    if (state.status === 'complete') {
+      setLastRefreshedAt(new Date());
+    }
+  }, [state.status, manualRefresh, autoRefreshTick]);
   const refreshKeys = useMemo(() => {
     const hasNodeRefreshes = Object.keys(nodeRefreshCounts).length > 0;
     if (manualRefresh === 0 && !hasNodeRefreshes) return autoRefreshKeys;
@@ -655,6 +676,15 @@ function CanvasContent({ id }: { id: number }) {
                   {t('Share')}
                 </Button>
               )}
+              <LastUpdated data-test="canvas-last-updated">
+                {t(
+                  'Updated %s',
+                  lastRefreshedAt.toLocaleTimeString([], {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  }),
+                )}
+              </LastUpdated>
             </TitleRow>
             {metadata.result?.description && (
               <Description>{metadata.result.description}</Description>
