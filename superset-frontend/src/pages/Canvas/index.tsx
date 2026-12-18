@@ -435,6 +435,39 @@ function CanvasContent({ id }: { id: number }) {
     [customCss],
   );
 
+  const [savedDescription, setSavedDescription] = useState<{
+    id: number;
+    description: string;
+  }>();
+  const description =
+    savedDescription?.id === id
+      ? savedDescription.description
+      : (metadata.result?.description ?? '');
+  const [descriptionInput, setDescriptionInput] = useState(0);
+  const saveDescription = useCallback(
+    async (next: string) => {
+      const trimmed = next.trim();
+      if (trimmed === description) return;
+      try {
+        await SupersetClient.put({
+          endpoint: `/api/v1/canvas/${id}`,
+          jsonPayload: { description: trimmed },
+        });
+        setSavedDescription({ id, description: trimmed });
+      } catch (response) {
+        const { error } = await getClientErrorObject(response);
+        addDangerToast(
+          t(
+            'The canvas description could not be saved: %s',
+            error || t('Unknown error'),
+          ),
+        );
+        setDescriptionInput(key => key + 1);
+      }
+    },
+    [addDangerToast, description, id],
+  );
+
   // The metadata resource has no refetch; a rename shows what was saved.
   const [renamed, setRenamed] = useState<{ id: number; title: string }>();
   // Shown while its PUT is in flight; only the latest rename may settle it.
@@ -686,8 +719,20 @@ function CanvasContent({ id }: { id: number }) {
                 )}
               </LastUpdated>
             </TitleRow>
-            {metadata.result?.description && (
-              <Description>{metadata.result.description}</Description>
+            {editing ? (
+              <Description data-test="canvas-description-editor">
+                <DynamicEditableTitle
+                  key={descriptionInput}
+                  title={description}
+                  maxLength={1000}
+                  placeholder={t('Add a description…')}
+                  label={t('Canvas description')}
+                  canEdit
+                  onSave={saveDescription}
+                />
+              </Description>
+            ) : (
+              description && <Description>{description}</Description>
             )}
           </Heading>
           <div ref={setToolbarSlot} />

@@ -16,14 +16,15 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { t } from '@apache-superset/core/translation';
 import {
   css,
   styled,
   SupersetTheme,
   useTheme,
 } from '@apache-superset/core/theme';
-import { Badge, Tooltip } from '@superset-ui/core/components';
+import { Badge, Input, Tooltip } from '@superset-ui/core/components';
 import ChangeTag from './ChangeTag';
 import { MARKS } from './changeMarks';
 import type { DraftChange } from './types';
@@ -130,10 +131,12 @@ export default function WidgetTitleRow({
   title,
   mark,
   align = 'left',
+  onRename,
 }: {
   title: string;
   mark?: DraftChange['kind'];
   align?: Align;
+  onRename?: (nextTitle: string) => void;
 }) {
   const theme = useTheme();
   const row = useRef<HTMLDivElement>(null);
@@ -142,6 +145,22 @@ export default function WidgetTitleRow({
   const tagWidth = useRef(0);
   const [fit, setFit] = useState<MarkerFit>('tag');
   const [cut, setCut] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [draftTitle, setDraftTitle] = useState(title);
+
+  useEffect(() => {
+    setDraftTitle(title);
+  }, [title]);
+
+  const commitRename = () => {
+    setEditing(false);
+    const trimmed = draftTitle.trim();
+    if (!trimmed || trimmed === title) {
+      setDraftTitle(title);
+      return;
+    }
+    onRename?.(trimmed);
+  };
 
   const measuredFor = useRef(mark);
   if (measuredFor.current !== mark) {
@@ -180,19 +199,59 @@ export default function WidgetTitleRow({
 
   return (
     <Row ref={row} $align={align} data-test="canvas-widget-title-row">
-      <Tooltip title={cut ? title : undefined} placement="topLeft">
-        <TitleText
-          ref={text}
-          data-test="canvas-widget-title"
-          onMouseEnter={event =>
-            setCut(
-              event.currentTarget.scrollWidth > event.currentTarget.clientWidth,
-            )
-          }
+      {editing && onRename ? (
+        <div
+          data-canvas-no-drag
+          style={{ flex: '1 1 auto', minWidth: 0 }}
+          onClick={event => event.stopPropagation()}
         >
-          {title}
-        </TitleText>
-      </Tooltip>
+          <Input
+            size="small"
+            autoFocus
+            maxLength={250}
+            value={draftTitle}
+            aria-label={t('Widget title')}
+            onChange={event => setDraftTitle(event.target.value)}
+            onBlur={commitRename}
+            onKeyDown={event => {
+              if (event.key === 'Enter') commitRename();
+              if (event.key === 'Escape') {
+                setDraftTitle(title);
+                setEditing(false);
+              }
+            }}
+            data-test="canvas-widget-title-input"
+          />
+        </div>
+      ) : (
+        <Tooltip
+          title={cut ? title : onRename ? t('Click to rename') : undefined}
+          placement="topLeft"
+        >
+          <TitleText
+            ref={text}
+            data-test="canvas-widget-title"
+            data-canvas-no-drag={onRename ? '' : undefined}
+            style={onRename ? { cursor: 'text' } : undefined}
+            onClick={
+              onRename
+                ? event => {
+                    event.stopPropagation();
+                    setEditing(true);
+                  }
+                : undefined
+            }
+            onMouseEnter={event =>
+              setCut(
+                event.currentTarget.scrollWidth >
+                  event.currentTarget.clientWidth,
+              )
+            }
+          >
+            {title}
+          </TitleText>
+        </Tooltip>
+      )}
       {mark &&
         mark !== 'removed' &&
         fit !== 'none' &&

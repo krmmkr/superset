@@ -295,6 +295,30 @@ export default function CanvasBody({
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
   }, [canDuplicateSelected, duplicateSelected]);
+  const renameNode = useCallback(
+    async (nodeId: string, nextTitle: string) => {
+      if (!editable || !draftToken) return;
+      try {
+        await SupersetClient.request({
+          endpoint: '/api/v1/canvas/draft',
+          method: 'PATCH',
+          headers: { [DRAFT_TOKEN_HEADER]: draftToken },
+          jsonPayload: {
+            revision: layout.revision,
+            ops: [{ op: 'rename', id: nodeId, name: nextTitle }],
+          },
+        });
+        reload();
+      } catch (response) {
+        const { error: msg } = await getClientErrorObject(response);
+        addDangerToast(
+          t('Could not rename widget: %s', msg || t('Unknown error')),
+        );
+      }
+    },
+    [editable, draftToken, layout.revision, reload, addDangerToast],
+  );
+
   const toolbar = (
     <CanvasToolbar
       canEdit={result.canEdit}
@@ -384,6 +408,7 @@ export default function CanvasBody({
             onPublish={onPublish}
             refreshKeys={refreshKeys}
             onRefreshNode={onRefreshNode}
+            onRenameNode={editable && draftToken ? renameNode : undefined}
             layout={layout}
             editable={editable}
             // Widgets read their data from the draft while one is open.

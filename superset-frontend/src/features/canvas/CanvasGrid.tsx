@@ -248,6 +248,8 @@ export interface CanvasGridProps {
   refreshKeys?: Record<string, number>;
   /** Refreshes a single widget on demand from its menu. */
   onRefreshNode?: (nodeId: string) => void;
+  /** Renames a widget entity inline while editing a draft. */
+  onRenameNode?: (nodeId: string, nextTitle: string) => void;
   /** Placements to render and the write path drag and resize commit through. */
   layout: CanvasLayout;
   /**
@@ -276,6 +278,7 @@ export default function CanvasGrid({
   onPublish,
   refreshKeys = {},
   onRefreshNode,
+  onRenameNode,
   layout,
   editable,
   draftToken,
@@ -676,6 +679,11 @@ export default function CanvasGrid({
             title={title}
             mark={mark}
             align={display.titleAlign ?? 'left'}
+            onRename={
+              editable && node.widgetId && onRenameNode
+                ? nextTitle => onRenameNode(nodeId, nextTitle)
+                : undefined
+            }
           />
         )}
         <CardBody data-test="canvas-widget-body">
