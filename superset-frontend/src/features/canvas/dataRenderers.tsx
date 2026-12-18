@@ -17,6 +17,7 @@
  * under the License.
  */
 import { useContext, useEffect, useMemo, useState } from 'react';
+import type { ColDef, RowClickedEvent } from 'ag-grid-community';
 import type { CanvasRendererProps } from 'src/core/canvas/types';
 import { css, styled, useTheme } from '@apache-superset/core/theme';
 import {
@@ -26,8 +27,7 @@ import {
 } from '@superset-ui/core';
 import {
   Statistic,
-  Table,
-  TableSize,
+  ThemedAgGridReact,
   Tooltip,
   Typography,
 } from '@superset-ui/core/components';
@@ -142,10 +142,25 @@ export function MetricTileRenderer(widget: Props) {
   );
 }
 
-interface ColumnDef {
+interface ColumnDef extends Partial<ColDef> {
   field?: string;
   headerName?: string;
+  headerBg?: string;
+  headerColor?: string;
 }
+
+const TableContainer = styled.div`
+  width: 100%;
+  height: 100%;
+  min-height: 160px;
+`;
+
+const DEFAULT_COL_DEF: ColDef = {
+  resizable: true,
+  sortable: true,
+  flex: 1,
+  minWidth: 100,
+};
 
 /**
  * How a table column's numbers read: a metric in Superset's default number
@@ -192,23 +207,64 @@ export function TableRenderer(widget: Props) {
     Boolean(primaryDimension) &&
     Boolean(binding?.datasetId || binding?.semanticViewId);
 
-  const columns = useMemo(() => {
+  const headerBg =
+    typeof props?.headerBg === 'string' && props.headerBg.trim()
+      ? props.headerBg.trim()
+      : undefined;
+  const headerColor =
+    typeof props?.headerColor === 'string' && props.headerColor.trim()
+      ? props.headerColor.trim()
+      : undefined;
+
+  const themeOverrides = useMemo(
+    () =>
+      headerBg || headerColor
+        ? {
+            ...(headerBg ? { headerBackgroundColor: headerBg } : {}),
+            ...(headerColor ? { headerTextColor: headerColor } : {}),
+          }
+        : undefined,
+    [headerBg, headerColor],
+  );
+
+  const columns = useMemo<ColDef[]>(() => {
     const fields = defs.length
       ? defs.filter(def => def.field)
       : Object.keys(rows[0] ?? {}).map(field => ({ field }) as ColumnDef);
     const metrics = metricLabels(binding);
     return fields.map(def => {
+      const { headerBg: colBg, headerColor: colColor, ...rest } = def;
       const field = def.field as string;
       const format = columnNumberFormatter(field, rows, metrics);
+      const formatValue = (value: unknown): string =>
+        typeof value === 'number' ? format(value) : String(value ?? '');
+      const headerName = def.headerName || field;
+      const existingHeaderStyle =
+        rest.headerStyle && typeof rest.headerStyle === 'object'
+          ? (rest.headerStyle as Record<string, string>)
+          : undefined;
+      const mergedHeaderStyle =
+        colBg || colColor || existingHeaderStyle
+          ? {
+              ...existingHeaderStyle,
+              ...(colBg ? { backgroundColor: colBg } : {}),
+              ...(colColor ? { color: colColor } : {}),
+            }
+          : undefined;
       return {
-        key: field,
-        dataIndex: field,
-        title: def.headerName || field,
-        render: (value: unknown) =>
-          typeof value === 'number' ? format(value) : String(value ?? ''),
+        ...rest,
+        field,
+        headerName,
+        headerTooltip: rest.headerTooltip ?? headerName,
+        ...(mergedHeaderStyle ? { headerStyle: mergedHeaderStyle } : {}),
+        valueFormatter:
+          rest.valueFormatter ?? (params => formatValue(params.value)),
+        tooltipValueGetter:
+          rest.tooltipValueGetter ?? (params => formatValue(params.value)),
       };
     });
   }, [defs, rows, binding]);
+
   if (loading && rows.length === 0) return <WidgetSkeleton shape="table" />;
   if (error) return <WidgetError message={error} onRetry={retry} />;
   if (rows.length === 0) {
@@ -220,49 +276,66 @@ export function TableRenderer(widget: Props) {
   }
   return (
     <WithQuery query={query} language={language} datasource={datasource}>
-      <Table
-        data={rows.map((row, index) => ({ key: index, ...row }))}
-        columns={columns}
-        loading={loading}
-        size={TableSize.Small}
-        usePagination={false}
-        sticky
-        onRow={
-          canCrossFilter && primaryDimension
-            ? record => {
-                const raw = record[primaryDimension];
-                const cellVal =
-                  raw !== undefined && raw !== null ? String(raw) : '';
-                const isSelected = Boolean(cellVal) && cellVal === selectedValue;
-                return {
-                  onClick: () => {
-                    if (!cellVal) return;
-                    const next = isSelected ? undefined : cellVal;
-                    setSelectedValue(next);
-                    if (!next) {
-                      setCrossFilter(undefined);
-                    } else {
-                      const filter: SelectFilterValue = {
-                        ...(binding?.datasetId
-                          ? { datasetId: binding.datasetId }
-                          : { semanticViewId: binding?.semanticViewId }),
-                        column: primaryDimension,
-                        values: [next],
-                      };
-                      setCrossFilter(filter);
-                    }
-                  },
-                  style: {
+      <TableContainer data-test="canvas-ag-grid-table" data-canvas-no-drag>
+        <ThemedAgGridReact
+          rowData={rows}
+          columnDefs={columns}
+          defaultColDef={DEFAULT_COL_DEF}
+          themeOverrides={themeOverrides}
+          loading={loading}
+          tooltipShowDelay={250}
+          tooltipInteraction
+          onRowClicked={
+            canCrossFilter && primaryDimension
+              ? (event: RowClickedEvent) => {
+                  const record = event.data as
+                    | Record<string, unknown>
+                    | undefined;
+                  if (!record) return;
+                  const raw = record[primaryDimension];
+                  const cellVal =
+                    raw !== undefined && raw !== null ? String(raw) : '';
+                  if (!cellVal) return;
+                  const isSelected = cellVal === selectedValue;
+                  const next = isSelected ? undefined : cellVal;
+                  setSelectedValue(next);
+                  if (!next) {
+                    setCrossFilter(undefined);
+                  } else {
+                    const filter: SelectFilterValue = {
+                      ...(binding?.datasetId
+                        ? { datasetId: binding.datasetId }
+                        : { semanticViewId: binding?.semanticViewId }),
+                      column: primaryDimension,
+                      values: [next],
+                    };
+                    setCrossFilter(filter);
+                  }
+                }
+              : undefined
+          }
+          getRowStyle={
+            canCrossFilter && primaryDimension
+              ? params => {
+                  const record = params.data as
+                    | Record<string, unknown>
+                    | undefined;
+                  const raw = record?.[primaryDimension];
+                  const cellVal =
+                    raw !== undefined && raw !== null ? String(raw) : '';
+                  const isSelected =
+                    Boolean(cellVal) && cellVal === selectedValue;
+                  return {
                     cursor: 'pointer',
                     ...(isSelected
                       ? { backgroundColor: theme.colorPrimaryBg }
                       : {}),
-                  },
-                };
-              }
-            : undefined
-        }
-      />
+                  };
+                }
+              : undefined
+          }
+        />
+      </TableContainer>
     </WithQuery>
   );
 }

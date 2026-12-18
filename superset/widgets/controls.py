@@ -487,10 +487,24 @@ class AgGridTableControls(BaseModel):
         alias="columnDefs",
         title="Column definitions",
         description=(
-            "Optional AG Grid column definitions. When empty, columns are "
-            "derived one-to-one from the query result columns."
+            "Optional AG Grid column definitions (e.g. `field`, `headerName`, "
+            "`width`, `pinned`, `headerTooltip`, `headerBg`, `headerColor`, "
+            "`headerStyle`). When empty, columns are derived one-to-one from "
+            "the query result columns."
         ),
         json_schema_extra={"x-control": "code", "x-language": "json"},
+    )
+    header_bg: str | None = Field(
+        default=None,
+        alias="headerBg",
+        title="Header background color",
+        description="Optional CSS color for the table header background, e.g. `#1677ff`.",
+    )
+    header_color: str | None = Field(
+        default=None,
+        alias="headerColor",
+        title="Header text color",
+        description="Optional CSS color for the table header text, e.g. `#ffffff`.",
     )
 
 
