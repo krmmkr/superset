@@ -32,6 +32,7 @@ import { CanvasDraftContext, CanvasVersionContext } from './useWidgetRows';
 import { useCanvasLogger } from './useCanvasLogger';
 import FilterField, { filterLabel } from './FilterField';
 import { useFilterPublisher } from './filterBar';
+import { CanvasInitialFiltersContext } from './initialFilters';
 
 const strings = (value: unknown): string[] =>
   Array.isArray(value) ? value.map(String) : [];
@@ -83,9 +84,16 @@ function FilterSelect({
     key: optionsKey,
     values: [],
   });
-  const [selected, setSelected] = useState(() =>
-    strings(props?.defaultSelection),
-  );
+  const initialFilters = useContext(CanvasInitialFiltersContext);
+  const [selected, setSelected] = useState(() => {
+    const hydrated = initialFilters.filter[nodeId] as
+      | Partial<SelectFilterValue>
+      | undefined;
+    if (hydrated && Array.isArray(hydrated.values)) {
+      return strings(hydrated.values);
+    }
+    return strings(props?.defaultSelection);
+  });
 
   useEffect(() => {
     setFetched(previous =>

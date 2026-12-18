@@ -506,6 +506,24 @@ class AgGridTableControls(BaseModel):
         title="Header text color",
         description="Optional CSS color for the table header text, e.g. `#ffffff`.",
     )
+    searchable: bool | None = Field(
+        default=None,
+        title="Show search box",
+        description="Show a quick search input above the table; auto-enabled above 25 rows when unset.",
+    )
+    pagination: bool | None = Field(
+        default=None,
+        title="Enable pagination",
+        description="Paginate table rows; auto-enabled above 100 rows when unset.",
+    )
+    page_size: int = Field(
+        default=50,
+        ge=5,
+        le=500,
+        alias="pageSize",
+        title="Page size",
+        description="Rows per page when pagination is enabled.",
+    )
 
 
 class ChartControls(BaseModel):

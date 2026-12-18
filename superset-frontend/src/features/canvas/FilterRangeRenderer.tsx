@@ -16,7 +16,7 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { useEffect, useState } from 'react';
+import { useContext, useEffect, useState } from 'react';
 import type { CanvasRendererProps } from 'src/core/canvas/types';
 import { t } from '@apache-superset/core/translation';
 import { css, styled } from '@apache-superset/core/theme';
@@ -28,6 +28,7 @@ import {
 } from './echarts/chartData';
 import FilterField, { filterLabel } from './FilterField';
 import { useFilterPublisher } from './filterBar';
+import { CanvasInitialFiltersContext } from './initialFilters';
 
 const Row = styled.div`
   ${({ theme }) => css`
@@ -61,11 +62,19 @@ function FilterRange({
   title,
   setFilterValue,
 }: CanvasRendererProps & { source: DataSource; column: string }) {
+  const initialFilters = useContext(CanvasInitialFiltersContext);
+  const hydratedRange = initialFilters.filter[nodeId] as
+    | Partial<RangeFilterValue>
+    | undefined;
   const [minVal, setMinVal] = useState<number | null>(() =>
-    asNumber(props?.defaultMin),
+    hydratedRange && hydratedRange.min !== undefined
+      ? asNumber(hydratedRange.min)
+      : asNumber(props?.defaultMin),
   );
   const [maxVal, setMaxVal] = useState<number | null>(() =>
-    asNumber(props?.defaultMax),
+    hydratedRange && hydratedRange.max !== undefined
+      ? asNumber(hydratedRange.max)
+      : asNumber(props?.defaultMax),
   );
   const minBound = asNumber(props?.minValue) ?? undefined;
   const maxBound = asNumber(props?.maxValue) ?? undefined;

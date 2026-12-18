@@ -69,6 +69,9 @@ export default function EchartsRenderer(widget: CanvasRendererProps) {
   const hasActiveCrossFilter = activeCrossFilters[nodeId] !== undefined;
   const binding = props?.dataBinding as DataBinding | undefined;
   const selectedRef = useRef<string[]>([]);
+  const chartInstanceRef = useRef<{
+    dispatchAction: (payload: Record<string, unknown>) => void;
+  } | null>(null);
   const crossFilterRef = useRef({
     enabled: crossFiltersEnabled,
     setCrossFilter,
@@ -85,7 +88,13 @@ export default function EchartsRenderer(widget: CanvasRendererProps) {
   };
 
   useEffect(() => {
-    if (!hasActiveCrossFilter) {
+    if (!hasActiveCrossFilter && selectedRef.current.length > 0) {
+      selectedRef.current.forEach(name => {
+        chartInstanceRef.current?.dispatchAction({
+          type: 'unselect',
+          name,
+        });
+      });
       selectedRef.current = [];
     }
   }, [hasActiveCrossFilter]);
@@ -134,16 +143,37 @@ export default function EchartsRenderer(widget: CanvasRendererProps) {
         const untitled = { ...chromed };
         delete untitled.title;
         const instance = echarts.init(container.current);
-        instance.setOption(
-          withNumberFormats(
-            themedOption(
-              withLabelColors(title ? untitled : chromed, colors.labelColors),
-              theme,
-              palette,
-            ),
+        const builtOption = withNumberFormats(
+          themedOption(
+            withLabelColors(title ? untitled : chromed, colors.labelColors),
+            theme,
+            palette,
           ),
         );
-        instance.on('click', (params: { name?: unknown }) => {
+        if (
+          crossFilterRef.current.enabled &&
+          crossFilterRef.current.column &&
+          Array.isArray(builtOption.series)
+        ) {
+          builtOption.series = builtOption.series.map(item =>
+            item && typeof item === 'object'
+              ? {
+                  selectedMode: 'single',
+                  select: {
+                    itemStyle: {
+                      borderColor: theme.colorPrimary,
+                      borderWidth: 2,
+                    },
+                  },
+                  blur: { itemStyle: { opacity: 0.35 } },
+                  ...(item as Record<string, unknown>),
+                }
+              : item,
+          );
+        }
+        instance.setOption(builtOption);
+        chartInstanceRef.current = instance;
+        instance.on('click', (params: { name?: unknown; seriesIndex?: number; dataIndex?: number }) => {
           const current = crossFilterRef.current;
           if (!current.enabled || !current.column) return;
           if (!current.datasetId && !current.semanticViewId) return;
@@ -152,8 +182,17 @@ export default function EchartsRenderer(widget: CanvasRendererProps) {
               ? String(params.name)
               : '';
           if (!clicked) return;
-          const next = selectedRef.current.includes(clicked) ? [] : [clicked];
+          const prev = selectedRef.current;
+          const isDeselect = prev.includes(clicked);
+          const next = isDeselect ? [] : [clicked];
           selectedRef.current = next;
+          if (typeof params.dataIndex === 'number') {
+            instance.dispatchAction({
+              type: isDeselect ? 'unselect' : 'select',
+              seriesIndex: params.seriesIndex ?? 0,
+              dataIndex: params.dataIndex,
+            });
+          }
           if (next.length === 0) {
             current.setCrossFilter(undefined);
           } else {
@@ -177,6 +216,7 @@ export default function EchartsRenderer(widget: CanvasRendererProps) {
     })();
     return () => {
       disposed = true;
+      chartInstanceRef.current = null;
       observer?.disconnect();
       chart?.dispose();
     };
@@ -196,6 +236,7 @@ export default function EchartsRenderer(widget: CanvasRendererProps) {
       query={data.query}
       language={data.language}
       datasource={data.datasource}
+      rows={data.rows}
     >
       {error ? (
         <WidgetError

@@ -19,6 +19,7 @@
 import { useContext, useEffect, useMemo, useState } from 'react';
 import type { ColDef, RowClickedEvent } from 'ag-grid-community';
 import type { CanvasRendererProps } from 'src/core/canvas/types';
+import { t } from '@apache-superset/core/translation';
 import { css, styled, useTheme } from '@apache-superset/core/theme';
 import {
   getNumberFormatter,
@@ -26,6 +27,8 @@ import {
   NumberFormatter,
 } from '@superset-ui/core';
 import {
+  Icons,
+  Input,
   Statistic,
   ThemedAgGridReact,
   Tooltip,
@@ -118,7 +121,12 @@ export function MetricTileRenderer(widget: Props) {
   // The card's title is the label; only an untitled tile names it here.
   const label = title ? '' : text(props?.label) || column;
   return (
-    <WithQuery query={query} language={language} datasource={datasource}>
+    <WithQuery
+      query={query}
+      language={language}
+      datasource={datasource}
+      rows={rows}
+    >
       <Tile>
         <Tooltip
           title={value === null ? undefined : `${prefix}${full}${suffix}`}
@@ -142,17 +150,39 @@ export function MetricTileRenderer(widget: Props) {
   );
 }
 
+interface ColorRule {
+  positive?: string;
+  negative?: string;
+  threshold?: number;
+}
+
 interface ColumnDef extends Partial<ColDef> {
   field?: string;
   headerName?: string;
   headerBg?: string;
   headerColor?: string;
+  colorRule?: ColorRule;
 }
+
+const TableShell = styled.div`
+  ${({ theme }) => css`
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: ${theme.sizeUnit * 1.5}px;
+    min-height: 160px;
+  `}
+`;
 
 const TableContainer = styled.div`
   width: 100%;
-  height: 100%;
-  min-height: 160px;
+  flex: 1;
+  min-height: 120px;
+`;
+
+const SearchRow = styled.div`
+  max-width: 260px;
 `;
 
 const DEFAULT_COL_DEF: ColDef = {
@@ -190,6 +220,7 @@ export function TableRenderer(widget: Props) {
   const [selectedValue, setSelectedValue] = useState<string | undefined>(
     undefined,
   );
+  const [quickFilter, setQuickFilter] = useState('');
   useEffect(() => {
     if (!hasActiveCrossFilter) {
       setSelectedValue(undefined);
@@ -233,7 +264,12 @@ export function TableRenderer(widget: Props) {
       : Object.keys(rows[0] ?? {}).map(field => ({ field }) as ColumnDef);
     const metrics = metricLabels(binding);
     return fields.map(def => {
-      const { headerBg: colBg, headerColor: colColor, ...rest } = def;
+      const {
+        headerBg: colBg,
+        headerColor: colColor,
+        colorRule,
+        ...rest
+      } = def;
       const field = def.field as string;
       const format = columnNumberFormatter(field, rows, metrics);
       const formatValue = (value: unknown): string =>
@@ -257,13 +293,39 @@ export function TableRenderer(widget: Props) {
         headerName,
         headerTooltip: rest.headerTooltip ?? headerName,
         ...(mergedHeaderStyle ? { headerStyle: mergedHeaderStyle } : {}),
+        ...(colorRule && !rest.cellStyle
+          ? {
+              cellStyle: params => {
+                if (typeof params.value !== 'number') return null;
+                const threshold = colorRule.threshold ?? 0;
+                if (params.value > threshold) {
+                  return { color: colorRule.positive || theme.colorSuccess };
+                }
+                if (params.value < threshold) {
+                  return { color: colorRule.negative || theme.colorError };
+                }
+                return null;
+              },
+            }
+          : {}),
         valueFormatter:
           rest.valueFormatter ?? (params => formatValue(params.value)),
         tooltipValueGetter:
           rest.tooltipValueGetter ?? (params => formatValue(params.value)),
       };
     });
-  }, [defs, rows, binding]);
+  }, [defs, rows, binding, theme.colorSuccess, theme.colorError]);
+
+  const showSearch =
+    props?.searchable === true ||
+    (props?.searchable !== false && rows.length > 25);
+  const enablePagination =
+    props?.pagination === true ||
+    (props?.pagination !== false && rows.length > 100);
+  const pageSize =
+    typeof props?.pageSize === 'number' && props.pageSize >= 5
+      ? props.pageSize
+      : 50;
 
   if (loading && rows.length === 0) return <WidgetSkeleton shape="table" />;
   if (error) return <WidgetError message={error} onRetry={retry} />;
@@ -275,67 +337,90 @@ export function TableRenderer(widget: Props) {
     );
   }
   return (
-    <WithQuery query={query} language={language} datasource={datasource}>
-      <TableContainer data-test="canvas-ag-grid-table" data-canvas-no-drag>
-        <ThemedAgGridReact
-          rowData={rows}
-          columnDefs={columns}
-          defaultColDef={DEFAULT_COL_DEF}
-          themeOverrides={themeOverrides}
-          loading={loading}
-          tooltipShowDelay={250}
-          tooltipInteraction
-          onRowClicked={
-            canCrossFilter && primaryDimension
-              ? (event: RowClickedEvent) => {
-                  const record = event.data as
-                    | Record<string, unknown>
-                    | undefined;
-                  if (!record) return;
-                  const raw = record[primaryDimension];
-                  const cellVal =
-                    raw !== undefined && raw !== null ? String(raw) : '';
-                  if (!cellVal) return;
-                  const isSelected = cellVal === selectedValue;
-                  const next = isSelected ? undefined : cellVal;
-                  setSelectedValue(next);
-                  if (!next) {
-                    setCrossFilter(undefined);
-                  } else {
-                    const filter: SelectFilterValue = {
-                      ...(binding?.datasetId
-                        ? { datasetId: binding.datasetId }
-                        : { semanticViewId: binding?.semanticViewId }),
-                      column: primaryDimension,
-                      values: [next],
-                    };
-                    setCrossFilter(filter);
+    <WithQuery
+      query={query}
+      language={language}
+      datasource={datasource}
+      rows={rows}
+    >
+      <TableShell data-test="canvas-ag-grid-table" data-canvas-no-drag>
+        {showSearch && (
+          <SearchRow>
+            <Input
+              size="small"
+              allowClear
+              prefix={<Icons.SearchOutlined iconSize="xs" />}
+              placeholder={t('Search table…')}
+              value={quickFilter}
+              onChange={event => setQuickFilter(event.target.value)}
+              data-test="canvas-table-search"
+            />
+          </SearchRow>
+        )}
+        <TableContainer>
+          <ThemedAgGridReact
+            rowData={rows}
+            columnDefs={columns}
+            defaultColDef={DEFAULT_COL_DEF}
+            themeOverrides={themeOverrides}
+            quickFilterText={quickFilter || undefined}
+            pagination={enablePagination}
+            paginationPageSize={pageSize}
+            loading={loading}
+            tooltipShowDelay={250}
+            tooltipInteraction
+            onRowClicked={
+              canCrossFilter && primaryDimension
+                ? (event: RowClickedEvent) => {
+                    const record = event.data as
+                      | Record<string, unknown>
+                      | undefined;
+                    if (!record) return;
+                    const raw = record[primaryDimension];
+                    const cellVal =
+                      raw !== undefined && raw !== null ? String(raw) : '';
+                    if (!cellVal) return;
+                    const isSelected = cellVal === selectedValue;
+                    const next = isSelected ? undefined : cellVal;
+                    setSelectedValue(next);
+                    if (!next) {
+                      setCrossFilter(undefined);
+                    } else {
+                      const filter: SelectFilterValue = {
+                        ...(binding?.datasetId
+                          ? { datasetId: binding.datasetId }
+                          : { semanticViewId: binding?.semanticViewId }),
+                        column: primaryDimension,
+                        values: [next],
+                      };
+                      setCrossFilter(filter);
+                    }
                   }
-                }
-              : undefined
-          }
-          getRowStyle={
-            canCrossFilter && primaryDimension
-              ? params => {
-                  const record = params.data as
-                    | Record<string, unknown>
-                    | undefined;
-                  const raw = record?.[primaryDimension];
-                  const cellVal =
-                    raw !== undefined && raw !== null ? String(raw) : '';
-                  const isSelected =
-                    Boolean(cellVal) && cellVal === selectedValue;
-                  return {
-                    cursor: 'pointer',
-                    ...(isSelected
-                      ? { backgroundColor: theme.colorPrimaryBg }
-                      : {}),
-                  };
-                }
-              : undefined
-          }
-        />
-      </TableContainer>
+                : undefined
+            }
+            getRowStyle={
+              canCrossFilter && primaryDimension
+                ? params => {
+                    const record = params.data as
+                      | Record<string, unknown>
+                      | undefined;
+                    const raw = record?.[primaryDimension];
+                    const cellVal =
+                      raw !== undefined && raw !== null ? String(raw) : '';
+                    const isSelected =
+                      Boolean(cellVal) && cellVal === selectedValue;
+                    return {
+                      cursor: 'pointer',
+                      ...(isSelected
+                        ? { backgroundColor: theme.colorPrimaryBg }
+                        : {}),
+                    };
+                  }
+                : undefined
+            }
+          />
+        </TableContainer>
+      </TableShell>
     </WithQuery>
   );
 }

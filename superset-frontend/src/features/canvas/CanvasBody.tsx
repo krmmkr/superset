@@ -34,6 +34,7 @@ import {
 } from './crossFilters';
 import DraftBanner from './DraftBanner';
 import CanvasToolbar from './CanvasToolbar';
+import AddWidgetModal from './AddWidgetModal';
 import { useDraftActions } from './useDraftActions';
 import { useDraftHistory } from './useDraftHistory';
 import { usePublishActiveCanvas } from './useActiveCanvas';
@@ -56,6 +57,8 @@ interface CanvasBodyProps {
   /** Records a value a widget published, for the nodes its scope reaches. */
   onPublish?: (kind: string, nodeId: string, value: unknown) => void;
   refreshKeys: Record<string, number>;
+  /** Refreshes a single widget on demand from its menu. */
+  onRefreshNode?: (nodeId: string) => void;
   /** Set while a draft is open; layout writes then go to the draft. */
   draftToken?: string;
   /**
@@ -115,6 +118,7 @@ export default function CanvasBody({
   events,
   onPublish,
   refreshKeys,
+  onRefreshNode,
   draftToken,
   draftGone = false,
   versionUuid,
@@ -128,7 +132,8 @@ export default function CanvasBody({
   const layout = useCanvasLayout(canvasId, result, reload, draftToken);
   const { chat: registeredChat } = useChat();
   const log = useCanvasLogger(canvasId, { isDraft: Boolean(draftToken) });
-  const { addDangerToast } = useToasts();
+  const { addDangerToast, addSuccessToast } = useToasts();
+  const [addWidgetOpen, setAddWidgetOpen] = useState(false);
   // A write that doesn't land is said once, where the user is looking. A
   // notice above the canvas is off-screen on anything taller than the window,
   // which is most of them, so a drag would snap back saying nothing.
@@ -221,6 +226,7 @@ export default function CanvasBody({
       titles={result.titles}
       menuItems={menuItems}
       onTidy={layout.tidy}
+      onAddWidget={editable && draftToken ? () => setAddWidgetOpen(true) : undefined}
     />
   );
   return (
@@ -288,6 +294,7 @@ export default function CanvasBody({
             events={events}
             onPublish={onPublish}
             refreshKeys={refreshKeys}
+            onRefreshNode={onRefreshNode}
             layout={layout}
             editable={editable}
             // Widgets read their data from the draft while one is open.
@@ -295,6 +302,17 @@ export default function CanvasBody({
             versionUuid={versionUuid}
           />
         </CanvasCrossFilterContext.Provider>
+      )}
+      {addWidgetOpen && draftToken && (
+        <AddWidgetModal
+          show
+          draftToken={draftToken}
+          revision={layout.revision}
+          onAdded={reload}
+          onHide={() => setAddWidgetOpen(false)}
+          addSuccessToast={addSuccessToast}
+          addDangerToast={addDangerToast}
+        />
       )}
     </CanvasSelectionContext.Provider>
   );

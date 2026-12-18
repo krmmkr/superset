@@ -16,7 +16,7 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { useEffect, useState } from 'react';
+import { useContext, useEffect, useState } from 'react';
 import type { CanvasRendererProps } from 'src/core/canvas/types';
 import { NO_TIME_RANGE, getExtensionsRegistry } from '@superset-ui/core';
 import { t } from '@apache-superset/core/translation';
@@ -28,6 +28,7 @@ import {
 } from './echarts/chartData';
 import FilterField, { filterLabel } from './FilterField';
 import { useFilterPublisher } from './filterBar';
+import { CanvasInitialFiltersContext } from './initialFilters';
 
 const initialRange = (value: unknown): string =>
   typeof value === 'string' && value ? value : NO_TIME_RANGE;
@@ -45,9 +46,16 @@ function FilterTimeRange({
   const DateFilterComponent =
     getExtensionsRegistry().get('filter.dateFilterControl') ??
     CanvasDateTimeFilterControl;
-  const [timeRange, setTimeRange] = useState(() =>
-    initialRange(props?.defaultTimeRange),
-  );
+  const initialFilters = useContext(CanvasInitialFiltersContext);
+  const [timeRange, setTimeRange] = useState(() => {
+    const hydrated = initialFilters.filter[nodeId] as
+      | Partial<TimeRangeFilterValue>
+      | undefined;
+    if (hydrated && typeof hydrated.timeRange === 'string' && hydrated.timeRange) {
+      return hydrated.timeRange;
+    }
+    return initialRange(props?.defaultTimeRange);
+  });
   const publish = useFilterPublisher(nodeId, setFilterValue, () =>
     setTimeRange(NO_TIME_RANGE),
   );

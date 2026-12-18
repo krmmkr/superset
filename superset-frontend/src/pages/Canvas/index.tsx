@@ -57,6 +57,8 @@ import {
 } from 'src/features/canvas/CanvasGrid';
 import { CanvasMetadata } from 'src/features/canvas/types';
 import CanvasShareModal from 'src/features/canvas/CanvasShareModal';
+import CanvasCssModal from 'src/features/canvas/CanvasCssModal';
+import { CanvasInitialFiltersContext } from 'src/features/canvas/initialFilters';
 import { useCanvasDefinition } from 'src/features/canvas/useCanvasDefinition';
 import { useDraftToken } from 'src/features/canvas/useDraftToken';
 import { registerBuiltinRenderers } from 'src/features/canvas/builtinRenderers';
@@ -140,6 +142,18 @@ const Page = styled.div<{ $fullscreen?: boolean }>`
         overflow: auto;
         background-color: ${theme.colorBgLayout};
       `
+    }
+
+    @media print {
+      padding: 0;
+
+      [data-test='canvas-toolbar'],
+      [data-test='canvas-share-button'],
+      [data-test='canvas-editing-tag'],
+      [data-test='canvas-filter-bar-actions'],
+      .canvas-widget-controls {
+        display: none !important;
+      }
     }
   `}
 `;
@@ -227,7 +241,8 @@ function CanvasBodyWithValues({
 }: Omit<ComponentProps<typeof CanvasBody>, 'values' | 'onValueChange'> & {
   onSnapshot?: (values: ScopeValues) => void;
 }) {
-  const [values, setValues] = useState<ScopeValues>(readUrlScopeValues);
+  const initialValues = useMemo(() => readUrlScopeValues(), []);
+  const [values, setValues] = useState<ScopeValues>(initialValues);
   useEffect(() => {
     onSnapshot?.(values);
   }, [onSnapshot, values]);
@@ -243,7 +258,9 @@ function CanvasBodyWithValues({
     [],
   );
   return (
-    <CanvasBody {...props} values={values} onValueChange={onValueChange} />
+    <CanvasInitialFiltersContext.Provider value={initialValues}>
+      <CanvasBody {...props} values={values} onValueChange={onValueChange} />
+    </CanvasInitialFiltersContext.Provider>
   );
 }
 
@@ -260,8 +277,13 @@ function CanvasContent({ id }: { id: number }) {
   );
   const [historyOpen, setHistoryOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
+  const [cssOpen, setCssOpen] = useState(false);
+  const [savedCss, setSavedCss] = useState<{ id: number; css: string }>();
   const [fullscreen, setFullscreen] = useState(false);
   const [manualRefresh, setManualRefresh] = useState(0);
+  const [nodeRefreshCounts, setNodeRefreshCounts] = useState<
+    Record<string, number>
+  >({});
   const valuesRef = useRef<ScopeValues>(emptyScopeValues());
   const { addDangerToast, addSuccessToast } = useToasts();
   // The header's right-hand side, handed to the body so its toolbar lands on
@@ -273,17 +295,26 @@ function CanvasContent({ id }: { id: number }) {
     state.status === 'complete' ? state.result.definition : undefined,
   );
   const refreshKeys = useMemo(() => {
-    if (manualRefresh === 0) return autoRefreshKeys;
+    const hasNodeRefreshes = Object.keys(nodeRefreshCounts).length > 0;
+    if (manualRefresh === 0 && !hasNodeRefreshes) return autoRefreshKeys;
     const nodeIds =
       state.status === 'complete'
         ? Object.keys(state.result.definition.nodes)
         : [];
     const next: Record<string, number> = { ...autoRefreshKeys };
     nodeIds.forEach(nodeId => {
-      next[nodeId] = (next[nodeId] ?? 0) + manualRefresh;
+      const bump = manualRefresh + (nodeRefreshCounts[nodeId] ?? 0);
+      if (bump > 0) next[nodeId] = (next[nodeId] ?? 0) + bump;
     });
     return next;
-  }, [autoRefreshKeys, manualRefresh, state]);
+  }, [autoRefreshKeys, manualRefresh, nodeRefreshCounts, state]);
+
+  const refreshNode = useCallback((nodeId: string) => {
+    setNodeRefreshCounts(previous => ({
+      ...previous,
+      [nodeId]: (previous[nodeId] ?? 0) + 1,
+    }));
+  }, []);
 
   useEffect(() => {
     const onFullscreenChange = () => {
@@ -342,7 +373,8 @@ function CanvasContent({ id }: { id: number }) {
 
   useOpenChatPanel(id);
 
-  const customCss = metadata.result?.css;
+  const customCss =
+    savedCss?.id === id ? savedCss.css : (metadata.result?.css ?? '');
   useEffect(
     () => (customCss ? injectCustomCss(customCss) : undefined),
     [customCss],
@@ -510,6 +542,24 @@ function CanvasContent({ id }: { id: number }) {
       ),
       onClick: toggleFullscreen,
     },
+    {
+      key: 'print',
+      label: (
+        <span data-test="canvas-print-button">{t('Print / Save as PDF')}</span>
+      ),
+      onClick: () => window.print(),
+    },
+    ...(shown.canEdit
+      ? [
+          {
+            key: 'edit-css',
+            label: (
+              <span data-test="canvas-edit-css-button">{t('Edit CSS')}</span>
+            ),
+            onClick: () => setCssOpen(true),
+          },
+        ]
+      : []),
     ...(history.versions
       ? [
           {
@@ -590,6 +640,17 @@ function CanvasContent({ id }: { id: number }) {
             show
           />
         )}
+        {cssOpen && (
+          <CanvasCssModal
+            canvasId={id}
+            initialCss={customCss}
+            show
+            onSaved={nextCss => setSavedCss({ id, css: nextCss })}
+            onHide={() => setCssOpen(false)}
+            addSuccessToast={addSuccessToast}
+            addDangerToast={addDangerToast}
+          />
+        )}
         {preview && (
           <VersionPreviewBanner
             version={preview._version}
@@ -606,6 +667,7 @@ function CanvasContent({ id }: { id: number }) {
           events={events}
           onPublish={onPublish}
           refreshKeys={refreshKeys}
+          onRefreshNode={refreshNode}
           draftToken={draft.token}
           draftGone={
             Boolean(draft.token) &&

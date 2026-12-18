@@ -78,33 +78,43 @@ export interface WithQueryProps {
    * query opens in SQL Lab.
    */
   datasource?: string;
+  /** Loaded rows for CSV download. */
+  rows?: Record<string, unknown>[];
+  /** Explore URL for saved chart widgets. */
+  exploreUrl?: string;
   children: ReactNode;
 }
 
 /**
- * A data widget with "View query": the query its data came from, as the
- * server ran it for this user, current filters and row level security
- * included. On a canvas it goes in the menu the canvas draws for the widget,
- * beside what extensions add; on its own, in a menu of its own.
+ * A data widget with "View query" and menu actions (CSV download, Explore
+ * link). On a canvas it reports into the hosted widget menu; on its own it
+ * renders a standalone menu.
  */
 export default function WithQuery({
   query,
   language,
   datasource,
+  rows,
+  exploreUrl,
   children,
 }: WithQueryProps) {
   const report = useContext(WidgetQueryContext);
+  const hasPayload = Boolean(
+    query || exploreUrl || (rows && rows.length > 0),
+  );
   useEffect(() => {
     if (!report) return undefined;
-    report(query ? { query, language, datasource } : undefined);
+    report(
+      hasPayload ? { query, language, datasource, rows, exploreUrl } : undefined,
+    );
     return () => report(undefined);
-  }, [report, query, language, datasource]);
+  }, [report, hasPayload, query, language, datasource, rows, exploreUrl]);
   if (report) return <Frame>{children}</Frame>;
-  if (!query) return <>{children}</>;
+  if (!hasPayload) return <>{children}</>;
   return (
     <Frame>
       {children}
-      <WidgetMenu query={{ query, language, datasource }} />
+      <WidgetMenu query={{ query, language, datasource, rows, exploreUrl }} />
     </Frame>
   );
 }

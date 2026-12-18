@@ -33,6 +33,7 @@ import { css, useTheme } from '@apache-superset/core/theme';
 import { logging } from '@apache-superset/core/utils';
 import {
   Button,
+  Modal,
   ModalTrigger,
   NoAnimationDropdown,
 } from '@superset-ui/core/components';
@@ -46,15 +47,19 @@ import { commands, useCommands, useMenu } from 'src/core';
 import { WIDGET_MENU_LOCATION } from 'src/core/canvas';
 import { CanvasWidgetChromeContext } from './widgetChrome';
 
-/** The query a data widget's rows came from, as the server ran it. */
+/** The query and actions a data widget reports to its menu. */
 export interface WidgetQuery {
-  query: string;
+  query?: string;
   language?: string;
   /**
    * The widget's source: a dataset's `<id>__table`, for opening the query in
    * SQL Lab, or a semantic view's `<id>__semantic_view`.
    */
   datasource?: string;
+  /** Loaded rows for client-side CSV download. */
+  rows?: Record<string, unknown>[];
+  /** Explore URL for saved `chart` widgets. */
+  exploreUrl?: string;
 }
 
 /**
@@ -67,8 +72,39 @@ export const WidgetQueryContext = createContext<
 
 const LANGUAGES: SupportedLanguage[] = ['sql', 'htmlbars', 'markdown', 'json'];
 const VIEW_QUERY = 'view_query';
+const EXPAND_WIDGET = 'expand_widget';
+const DOWNLOAD_CSV = 'download_csv';
+const REFRESH_WIDGET = 'refresh_widget';
+const OPEN_EXPLORE = 'open_explore';
 const GROUPS = ['primary', 'secondary', 'context'] as const;
 const NO_KEYS: readonly string[] = Object.freeze([]);
+
+function downloadRowsCsv(rows: Record<string, unknown>[], filename: string) {
+  if (rows.length === 0) return;
+  const cols = Array.from(
+    rows.reduce((set, row) => {
+      Object.keys(row).forEach(k => set.add(k));
+      return set;
+    }, new Set<string>()),
+  );
+  const escape = (value: unknown): string => {
+    const str = value === null || value === undefined ? '' : String(value);
+    return /[",\n\r]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
+  };
+  const csv = [
+    cols.map(escape).join(','),
+    ...rows.map(row => cols.map(col => escape(row[col])).join(',')),
+  ].join('\r\n');
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = `${filename.replace(/[^a-z0-9-_]+/gi, '_') || 'widget'}.csv`;
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
+  URL.revokeObjectURL(url);
+}
 
 interface ExtensionItem {
   key: string;
@@ -199,6 +235,9 @@ export function MenuContextScope({
 
 export interface WidgetMenuProps {
   query?: WidgetQuery;
+  title?: string;
+  onExpand?: () => void;
+  onRefresh?: () => void;
   /** Extension items, a group per array; see `useExtensionItems`. */
   groups?: ExtensionItem[][];
   /** Runs an extension item's command. */
@@ -206,19 +245,54 @@ export interface WidgetMenuProps {
 }
 
 /**
- * A widget's menu: "View query" when the widget has a query, then what
- * extensions registered for its type. Renders into the canvas's chrome node
- * where there is one, so it sits beside the content rather than inside it --
- * out of its scrolling, clipping and stacking -- and in place otherwise.
+ * A widget's menu: "View query" when the widget has a query, then built-in
+ * actions (Expand, Download CSV, Open in Explore, Refresh) and what extensions
+ * registered for its type.
  */
-export function WidgetMenu({ query, groups = [], onCommand }: WidgetMenuProps) {
+export function WidgetMenu({
+  query,
+  title,
+  onExpand,
+  onRefresh,
+  groups = [],
+  onCommand,
+}: WidgetMenuProps) {
   const theme = useTheme();
   const chrome = useContext(CanvasWidgetChromeContext);
   const [open, setOpen] = useState(false);
   const queryModal = useRef<ModalTriggerRef['current']>(null);
 
   const items: MenuItem[] = [];
-  if (query) {
+  if (onExpand) {
+    items.push({
+      key: EXPAND_WIDGET,
+      label: <span data-test="expand-widget-menu-item">{t('Expand')}</span>,
+    });
+  }
+  if (onRefresh) {
+    items.push({
+      key: REFRESH_WIDGET,
+      label: <span data-test="refresh-widget-menu-item">{t('Refresh')}</span>,
+    });
+  }
+  if (query?.rows && query.rows.length > 0) {
+    items.push({
+      key: DOWNLOAD_CSV,
+      label: (
+        <span data-test="download-csv-menu-item">{t('Download CSV')}</span>
+      ),
+    });
+  }
+  if (query?.exploreUrl) {
+    items.push({
+      key: OPEN_EXPLORE,
+      label: (
+        <span data-test="open-explore-menu-item">{t('Open in Explore')}</span>
+      ),
+    });
+  }
+  if (query?.query) {
+    const querySql = query.query;
     items.push({
       key: VIEW_QUERY,
       label: (
@@ -232,10 +306,10 @@ export function WidgetMenu({ query, groups = [], onCommand }: WidgetMenuProps) {
             // A semantic view's provider request is shown as sent: ViewQuery
             // reads the id as a dataset's to format the SQL in its dialect.
             query.datasource?.endsWith('__semantic_view') ? (
-              <SemanticRequestView requestText={query.query} />
+              <SemanticRequestView requestText={querySql} />
             ) : (
               <ViewQuery
-                sql={query.query}
+                sql={querySql}
                 datasource={query.datasource ?? ''}
                 language={
                   LANGUAGES.find(supported => supported === query.language) ??
@@ -276,6 +350,14 @@ export function WidgetMenu({ query, groups = [], onCommand }: WidgetMenuProps) {
           onClick={({ key, domEvent }) => {
             if (key === VIEW_QUERY && !queryModal.current?.showModal) {
               queryModal.current?.open(domEvent);
+            } else if (key === EXPAND_WIDGET) {
+              onExpand?.();
+            } else if (key === REFRESH_WIDGET) {
+              onRefresh?.();
+            } else if (key === DOWNLOAD_CSV && query?.rows) {
+              downloadRowsCsv(query.rows, title || 'canvas_widget');
+            } else if (key === OPEN_EXPLORE && query?.exploreUrl) {
+              window.open(query.exploreUrl, '_blank', 'noopener,noreferrer');
             }
             const command = commandOf.get(String(key));
             if (command) onCommand?.(command);
@@ -317,6 +399,8 @@ export interface HostedWidgetMenuProps {
   widgetType: string;
   /** Containers get no menu; the widgets in them have their own. */
   container: boolean;
+  title?: string;
+  onRefresh?: () => void;
   /** The context keys the widget's renderer set, which items' `when` name. */
   contextKeys?: readonly string[];
   children: ReactNode;
@@ -324,18 +408,24 @@ export interface HostedWidgetMenuProps {
 
 /**
  * The menu the canvas draws for every widget it places: what the renderer
- * reports through `WidgetQueryContext`, and the extensions' items for the
- * widget's type that apply to it. A command run from it is told which widget,
- * and reads the rest from `canvas.getWidget`.
+ * reports through `WidgetQueryContext`, built-in actions, and the extensions'
+ * items for the widget's type that apply to it.
  */
 export function HostedWidgetMenu({
   widget,
   widgetType,
   container,
+  title,
+  onRefresh,
   contextKeys,
   children,
 }: HostedWidgetMenuProps) {
   const [query, setQuery] = useState<WidgetQuery>();
+  const [expanded, setExpanded] = useState(false);
+  const expandable =
+    !container &&
+    !widgetType.startsWith('filter.') &&
+    widgetType !== 'link-bar';
   const groups = useExtensionItems(
     container ? undefined : widgetType,
     contextKeys,
@@ -347,8 +437,26 @@ export function HostedWidgetMenu({
   };
   return (
     <WidgetQueryContext.Provider value={setQuery}>
-      {children}
-      <WidgetMenu query={query} groups={groups} onCommand={run} />
+      {expanded ? null : children}
+      <WidgetMenu
+        query={query}
+        title={title}
+        onExpand={expandable ? () => setExpanded(true) : undefined}
+        onRefresh={expandable ? onRefresh : undefined}
+        groups={groups}
+        onCommand={run}
+      />
+      {expanded && (
+        <Modal
+          show
+          onHide={() => setExpanded(false)}
+          title={title || t('Widget')}
+          hideFooter
+          width="92vw"
+        >
+          <div style={{ height: '78vh' }}>{children}</div>
+        </Modal>
+      )}
     </WidgetQueryContext.Provider>
   );
 }

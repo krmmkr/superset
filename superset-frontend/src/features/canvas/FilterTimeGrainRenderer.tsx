@@ -16,7 +16,7 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { useEffect, useMemo, useState } from 'react';
+import { useContext, useEffect, useMemo, useState } from 'react';
 import type { CanvasRendererProps } from 'src/core/canvas/types';
 import { t } from '@apache-superset/core/translation';
 import { Select } from '@superset-ui/core/components';
@@ -26,6 +26,7 @@ import type {
 } from './echarts/chartData';
 import FilterField from './FilterField';
 import { useFilterPublisher } from './filterBar';
+import { CanvasInitialFiltersContext } from './initialFilters';
 
 const ALL_GRAINS: TimeGrain[] = ['PT1H', 'P1D', 'P1W', 'P1M', 'P3M', 'P1Y'];
 
@@ -47,9 +48,16 @@ function FilterTimeGrain({
   title,
   setCustomizationValue,
 }: CanvasRendererProps) {
-  const [grain, setGrain] = useState<TimeGrain | undefined>(() =>
-    isGrain(props?.defaultGrain) ? props.defaultGrain : undefined,
-  );
+  const initialFilters = useContext(CanvasInitialFiltersContext);
+  const [grain, setGrain] = useState<TimeGrain | undefined>(() => {
+    const hydrated = initialFilters.customization[nodeId] as
+      | Partial<TimeGrainCustomizationValue>
+      | undefined;
+    if (hydrated?.kind === 'time_grain' && isGrain(hydrated.timeGrain)) {
+      return hydrated.timeGrain;
+    }
+    return isGrain(props?.defaultGrain) ? props.defaultGrain : undefined;
+  });
   const publish = useFilterPublisher(nodeId, setCustomizationValue, () =>
     setGrain(undefined),
   );

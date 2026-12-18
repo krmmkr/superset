@@ -16,7 +16,7 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { useEffect, useMemo, useState } from 'react';
+import { useContext, useEffect, useMemo, useState } from 'react';
 import type { CanvasRendererProps } from 'src/core/canvas/types';
 import { t } from '@apache-superset/core/translation';
 import { Select } from '@superset-ui/core/components';
@@ -27,6 +27,7 @@ import {
 } from './echarts/chartData';
 import FilterField from './FilterField';
 import { useFilterPublisher } from './filterBar';
+import { CanvasInitialFiltersContext } from './initialFilters';
 
 const strings = (value: unknown): string[] =>
   Array.isArray(value)
@@ -41,9 +42,16 @@ function FilterGroupBy({
   setCustomizationValue,
 }: CanvasRendererProps & { source: DataSource }) {
   const multiSelect = props?.multiSelect !== false;
-  const [selected, setSelected] = useState<string[]>(() =>
-    strings(props?.defaultColumns),
-  );
+  const initialFilters = useContext(CanvasInitialFiltersContext);
+  const [selected, setSelected] = useState<string[]>(() => {
+    const hydrated = initialFilters.customization[nodeId] as
+      | Partial<GroupByCustomizationValue>
+      | undefined;
+    if (hydrated?.kind === 'group_by' && Array.isArray(hydrated.columns)) {
+      return strings(hydrated.columns);
+    }
+    return strings(props?.defaultColumns);
+  });
   const publish = useFilterPublisher(nodeId, setCustomizationValue, () =>
     setSelected([]),
   );

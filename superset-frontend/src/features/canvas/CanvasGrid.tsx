@@ -246,6 +246,8 @@ export interface CanvasGridProps {
   onPublish?: (kind: string, nodeId: string, value: unknown) => void;
   /** Per node, how many automatic refreshes have reached it. */
   refreshKeys?: Record<string, number>;
+  /** Refreshes a single widget on demand from its menu. */
+  onRefreshNode?: (nodeId: string) => void;
   /** Placements to render and the write path drag and resize commit through. */
   layout: CanvasLayout;
   /**
@@ -273,6 +275,7 @@ export default function CanvasGrid({
   events = {},
   onPublish,
   refreshKeys = {},
+  onRefreshNode,
   layout,
   editable,
   draftToken,
@@ -600,6 +603,8 @@ export default function CanvasGrid({
           widget={{ canvasId, nodeId }}
           widgetType={widgetType}
           container={Array.isArray(node.children)}
+          title={title}
+          onRefresh={onRefreshNode ? () => onRefreshNode(nodeId) : undefined}
           contextKeys={menuContexts.keysOf(nodeId, widgetType)}
         >
           <MenuContextScope

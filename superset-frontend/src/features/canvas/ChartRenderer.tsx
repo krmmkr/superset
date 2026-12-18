@@ -38,6 +38,7 @@ import {
   type TimeGrain,
 } from './echarts/chartData';
 import { dataFilters } from './useWidgetRows';
+import WithQuery from './WithQuery';
 import { WidgetError, WidgetSkeleton } from './WidgetStates';
 
 /** What a canvas keeps of a saved chart: enough to draw it with its own settings. */
@@ -300,13 +301,15 @@ export default function ChartRenderer(widget: CanvasRendererProps) {
   }
   if (!formData) return <WidgetSkeleton shape="chart" />;
   return (
-    <AssetChart
-      formData={formData}
-      height="100%"
-      width="100%"
-      emitCrossFilters={crossFiltersEnabled}
-      filterState={filterState}
-      onDataMaskChange={crossFiltersEnabled ? onDataMaskChange : undefined}
-    />
+    <WithQuery exploreUrl={`/explore/?slice_id=${chartId}`}>
+      <AssetChart
+        formData={formData}
+        height="100%"
+        width="100%"
+        emitCrossFilters={crossFiltersEnabled}
+        filterState={filterState}
+        onDataMaskChange={crossFiltersEnabled ? onDataMaskChange : undefined}
+      />
+    </WithQuery>
   );
 }

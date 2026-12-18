@@ -239,6 +239,7 @@ export default function KpiCardRenderer(widget: CanvasRendererProps) {
       query={data.query}
       language={data.language}
       datasource={data.datasource}
+      rows={data.rows}
     >
       <Card data-test="canvas-kpi-card">
         <div>

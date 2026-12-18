@@ -80,6 +80,8 @@ export interface CanvasToolbarProps {
   menuItems?: MenuItem[];
   /** Compacts the layout and evens out its rows, as one step. */
   onTidy?: () => void;
+  /** Opens the manual "+ Add widget" modal while editing a draft. */
+  onAddWidget?: () => void;
 }
 
 /**
@@ -101,6 +103,7 @@ export default function CanvasToolbar({
   titles,
   menuItems = [],
   onTidy,
+  onAddWidget,
 }: CanvasToolbarProps) {
   const editing = Boolean(draftToken);
   const { chat: registeredChat, open: chatOpen } = useChat();
@@ -234,6 +237,17 @@ export default function CanvasToolbar({
   };
   return (
     <Bar data-test="canvas-toolbar">
+      {onAddWidget && (
+        <Button
+          buttonStyle="secondary"
+          disabled={saving || busy}
+          onClick={onAddWidget}
+          icon={<Icons.PlusOutlined iconSize="m" />}
+          data-test="canvas-add-widget"
+        >
+          {t('Add widget')}
+        </Button>
+      )}
       <Tooltip title={t('Undo')}>
         <Button
           buttonStyle="link"
