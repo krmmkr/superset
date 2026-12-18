@@ -506,10 +506,10 @@ class AgGridTableControls(BaseModel):
         title="Header text color",
         description="Optional CSS color for the table header text, e.g. `#ffffff`.",
     )
-    searchable: bool | None = Field(
-        default=None,
+    searchable: bool = Field(
+        default=False,
         title="Show search box",
-        description="Show a quick search input above the table; auto-enabled above 25 rows when unset.",
+        description="Show a quick search input above the table when enabled.",
     )
     pagination: bool | None = Field(
         default=None,

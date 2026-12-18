@@ -182,7 +182,24 @@ const TableContainer = styled.div`
 `;
 
 const SearchRow = styled.div`
-  max-width: 260px;
+  ${({ theme }) => css`
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: ${theme.sizeUnit * 2}px;
+  `}
+`;
+
+const RowCount = styled.span`
+  ${({ theme }) => css`
+    color: ${theme.colorTextTertiary};
+    font-size: ${theme.fontSizeSM}px;
+  `}
+`;
+
+const SearchBox = styled.div`
+  width: 220px;
+  max-width: 100%;
 `;
 
 const DEFAULT_COL_DEF: ColDef = {
@@ -313,9 +330,7 @@ export function TableRenderer(widget: Props) {
     });
   }, [defs, rows, binding, theme.colorSuccess, theme.colorError]);
 
-  const showSearch =
-    props?.searchable === true ||
-    (props?.searchable !== false && rows.length > 25);
+  const showSearch = props?.searchable === true;
   const enablePagination =
     props?.pagination === true ||
     (props?.pagination !== false && rows.length > 100);
@@ -343,15 +358,22 @@ export function TableRenderer(widget: Props) {
       <TableShell data-test="canvas-ag-grid-table" data-canvas-no-drag>
         {showSearch && (
           <SearchRow>
-            <Input
-              size="small"
-              allowClear
-              prefix={<Icons.SearchOutlined iconSize="xs" />}
-              placeholder={t('Search table…')}
-              value={quickFilter}
-              onChange={event => setQuickFilter(event.target.value)}
-              data-test="canvas-table-search"
-            />
+            <RowCount>{t('%s rows', rows.length)}</RowCount>
+            <SearchBox>
+              <Input
+                allowClear
+                prefix={
+                  <Icons.SearchOutlined
+                    iconSize="s"
+                    iconColor={theme.colorTextTertiary}
+                  />
+                }
+                placeholder={t('Search…')}
+                value={quickFilter}
+                onChange={event => setQuickFilter(event.target.value)}
+                data-test="canvas-table-search"
+              />
+            </SearchBox>
           </SearchRow>
         )}
         <TableContainer>
