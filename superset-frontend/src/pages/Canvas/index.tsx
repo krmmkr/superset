@@ -34,9 +34,11 @@ import {
   SupersetClient,
 } from '@superset-ui/core';
 import {
+  Button,
   CertifiedBadge,
   DynamicEditableTitle,
   EmptyState,
+  Icons,
   Loading,
   Tag,
 } from '@superset-ui/core/components';
@@ -53,6 +55,7 @@ import {
   ScopeValues,
 } from 'src/features/canvas/CanvasGrid';
 import { CanvasMetadata } from 'src/features/canvas/types';
+import CanvasShareModal from 'src/features/canvas/CanvasShareModal';
 import { useCanvasDefinition } from 'src/features/canvas/useCanvasDefinition';
 import { useDraftToken } from 'src/features/canvas/useDraftToken';
 import { registerBuiltinRenderers } from 'src/features/canvas/builtinRenderers';
@@ -189,6 +192,8 @@ function CanvasContent({ id }: { id: number }) {
     id,
   );
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [shareOpen, setShareOpen] = useState(false);
+  const { addDangerToast, addSuccessToast } = useToasts();
   // The header's right-hand side, handed to the body so its toolbar lands on
   // the title row. State rather than a ref: the body renders into the node, so
   // it has to re-render once the node exists.
@@ -218,7 +223,6 @@ function CanvasContent({ id }: { id: number }) {
     [customCss],
   );
 
-  const { addDangerToast } = useToasts();
   // The metadata resource has no refetch; a rename shows what was saved.
   const [renamed, setRenamed] = useState<{ id: number; title: string }>();
   // Shown while its PUT is in flight; only the latest rename may settle it.
@@ -404,6 +408,17 @@ function CanvasContent({ id }: { id: number }) {
                   {t('Editing')}
                 </Tag>
               )}
+              {shown.canEdit && (
+                <Button
+                  buttonStyle="tertiary"
+                  buttonSize="small"
+                  icon={<Icons.UserOutlined />}
+                  onClick={() => setShareOpen(true)}
+                  data-test="canvas-share-button"
+                >
+                  {t('Share')}
+                </Button>
+              )}
             </TitleRow>
             {metadata.result?.description && (
               <Description>{metadata.result.description}</Description>
@@ -411,6 +426,18 @@ function CanvasContent({ id }: { id: number }) {
           </Heading>
           <div ref={setToolbarSlot} />
         </Header>
+        {shareOpen && (
+          <CanvasShareModal
+            addDangerToast={addDangerToast}
+            addSuccessToast={addSuccessToast}
+            canvasId={id}
+            canvasTitle={title ?? ''}
+            editors={metadata.result?.editors}
+            viewers={metadata.result?.viewers}
+            onHide={() => setShareOpen(false)}
+            show
+          />
+        )}
         {preview && (
           <VersionPreviewBanner
             version={preview._version}
