@@ -31,7 +31,8 @@ const Wrapper = styled.div`
     display: flex;
     flex-direction: column;
     gap: ${theme.sizeUnit}px;
-    min-width: min(100%, ${theme.sizeUnit * 50}px);
+    /* As narrow as its cell: a minimum would only grow scrollbars there. */
+    min-width: 0;
   `}
 `;
 
