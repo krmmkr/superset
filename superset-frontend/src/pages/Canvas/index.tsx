@@ -133,6 +133,40 @@ const Page = styled.div<{ $fullscreen?: boolean }>`
     display: flex;
     flex-direction: column;
     gap: ${theme.sizeUnit * 4}px;
+
+    &,
+    * {
+      scrollbar-width: thin;
+      scrollbar-color: ${theme.colorBorder} transparent;
+    }
+
+    &::-webkit-scrollbar,
+    *::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+
+    &::-webkit-scrollbar-track,
+    *::-webkit-scrollbar-track {
+      background: transparent;
+    }
+
+    &::-webkit-scrollbar-thumb,
+    *::-webkit-scrollbar-thumb {
+      background-color: ${theme.colorFillSecondary};
+      border-radius: 999px;
+    }
+
+    &::-webkit-scrollbar-thumb:hover,
+    *::-webkit-scrollbar-thumb:hover {
+      background-color: ${theme.colorTextQuaternary};
+    }
+
+    &::-webkit-scrollbar-corner,
+    *::-webkit-scrollbar-corner {
+      background: transparent;
+    }
+
     ${
       $fullscreen &&
       css`

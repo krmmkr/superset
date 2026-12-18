@@ -248,14 +248,11 @@ export function TableRenderer(widget: Props) {
       : undefined;
 
   const themeOverrides = useMemo(
-    () =>
-      headerBg || headerColor
-        ? {
-            ...(headerBg ? { headerBackgroundColor: headerBg } : {}),
-            ...(headerColor ? { headerTextColor: headerColor } : {}),
-          }
-        : undefined,
-    [headerBg, headerColor],
+    () => ({
+      headerBackgroundColor: headerBg ?? theme.colorBgLayout,
+      ...(headerColor ? { headerTextColor: headerColor } : {}),
+    }),
+    [headerBg, headerColor, theme.colorBgLayout],
   );
 
   const columns = useMemo<ColDef[]>(() => {
