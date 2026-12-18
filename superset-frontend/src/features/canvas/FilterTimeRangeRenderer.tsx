@@ -21,7 +21,11 @@ import type { CanvasRendererProps } from 'src/core/canvas/types';
 import { NO_TIME_RANGE, getExtensionsRegistry } from '@superset-ui/core';
 import { t } from '@apache-superset/core/translation';
 import DateFilterControl from 'src/explore/components/controls/DateFilterControl';
-import type { TimeRangeFilterValue } from './echarts/chartData';
+import {
+  filterSourceOf,
+  type DataSource,
+  type TimeRangeFilterValue,
+} from './echarts/chartData';
 import FilterField, { filterLabel } from './FilterField';
 import { useFilterPublisher } from './filterBar';
 
@@ -29,13 +33,13 @@ const initialRange = (value: unknown): string =>
   typeof value === 'string' && value ? value : NO_TIME_RANGE;
 
 function FilterTimeRange({
-  datasetId,
+  source,
   column,
   nodeId,
   props,
   title,
   setFilterValue,
-}: CanvasRendererProps & { datasetId: number; column: string }) {
+}: CanvasRendererProps & { source: DataSource; column: string }) {
   // The same extension point the dashboard's native time filter uses, so a
   // deployment's replacement control applies here too.
   const DateFilterComponent =
@@ -52,9 +56,16 @@ function FilterTimeRange({
   // the previous binding left. Without a column the range is global: it
   // carries no dataset, so saved charts apply it on their own time column.
   useEffect(() => {
+    const { datasetId, semanticViewId } = source;
     let value: TimeRangeFilterValue | null = null;
     if (timeRange !== NO_TIME_RANGE) {
-      value = column ? { datasetId, column, timeRange } : { timeRange };
+      value = column
+        ? {
+            ...(datasetId ? { datasetId } : { semanticViewId }),
+            column,
+            timeRange,
+          }
+        : { timeRange };
     }
     publish(value);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -74,26 +85,27 @@ function FilterTimeRange({
 }
 
 /**
- * A time range picker on one temporal column, or on every saved chart's own
- * time column when it names none. Its value reaches the widgets in its scope
- * as `{datasetId, column, timeRange}` (`{timeRange}` alone for the global
- * form), or clears with no range.
+ * A time range picker on one temporal column or semantic dimension, or on
+ * every saved chart's own time column when it names none. Its value reaches the
+ * widgets in its scope as `{datasetId, column, timeRange}` (`semanticViewId`
+ * for a semantic view, or `{timeRange}` alone for the global form), or clears
+ * with no range.
  */
 export default function FilterTimeRangeRenderer(widget: CanvasRendererProps) {
-  const datasetId = Number(widget.props?.datasetId);
+  const source = filterSourceOf(widget.props);
   const column =
     typeof widget.props?.column === 'string' ? widget.props.column : '';
   const sourceKey = JSON.stringify([
     widget.canvasId,
     widget.nodeId,
-    datasetId,
+    source,
     column,
   ]);
   return (
     <FilterTimeRange
       key={sourceKey}
       {...widget}
-      datasetId={datasetId}
+      source={source}
       column={column}
     />
   );

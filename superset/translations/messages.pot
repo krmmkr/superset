@@ -17525,6 +17525,9 @@ msgid_plural "These filters need a value before the changes can be applied: %s"
 msgstr[0] ""
 msgstr[1] ""
 
+msgid "This filter's semantic view changed; an editor has to update the filter."
+msgstr ""
+
 msgid "This folder is currently empty"
 msgstr ""
 
